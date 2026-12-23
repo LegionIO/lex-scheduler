@@ -61,16 +61,27 @@ module Legion
           def schedule_publish_occurrence(occurrence:, options:, task:, now:)
             schedule_publish(task: task, options: options, occurrence: occurrence)
             data_connection.transaction do
-              occurrence.update(delivered_at: now, status: Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:delivered))
+              # A fast consumer can finish before the publisher receives confirmation.
+              statuses = Legion::Extensions::Scheduler::OCCURRENCE_STATUSES
+              slot = models_class::ScheduleOccurrence.where(id: occurrence[:id])
+              changed = slot.where(status: statuses.fetch(:recorded)).update(delivered_at: now, status: statuses.fetch(:delivered))
+              slot.update(delivered_at: now) if changed.zero?
               models_class::ScheduleLog.create(schedule_id: occurrence[:schedule_id], task_id: task[:id], function_id: task[:function_id],
                                                success: nil, status: 'dispatched', created: now)
-              models_class::Schedule.where(id: occurrence[:schedule_id]).update(last_run: occurrence[:scheduled_at], updated: now)
+              schedule_advance_cursor(occurrence: occurrence, now: now)
             end
+          end
+
+          def schedule_advance_cursor(occurrence:, now:)
+            slot = occurrence[:scheduled_at]
+            models_class::Schedule.where(id: occurrence[:schedule_id])
+                                  .where { (last_run =~ nil) | (last_run < slot) }
+                                  .update(last_run: slot, updated: now)
           end
 
           def schedule_reconcile(schedule_id:, now:)
             occurrences = models_class::ScheduleOccurrence.where(schedule_id: schedule_id)
-            occurrences.where(completed_at: nil).exclude(task_id: nil).exclude(delivered_at: nil).all.each do |occurrence|
+            occurrences.where(completed_at: nil).exclude(task_id: nil).all.each do |occurrence|
               outcome = schedule_task_outcome(task: occurrence.task, depth: 0, now: now)
               next unless outcome && (outcome[:completed_at] || outcome[:status] != occurrence[:status])
 
@@ -79,6 +90,8 @@ module Legion
                                      .update(outcome.slice(:completed_at, :status))
                 next if changed.zero?
 
+                # Recovery after interruption can prove completion without a broker receipt.
+                schedule_advance_cursor(occurrence: occurrence, now: now) if outcome[:completed_at] && !occurrence[:delivered_at]
                 models_class::ScheduleLog.create(schedule_id: schedule_id, task_id: occurrence[:task_id], success: outcome[:success],
                                                  status: outcome[:status], created: outcome[:completed_at] || now)
               end

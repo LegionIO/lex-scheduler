@@ -56,7 +56,7 @@ Queue arguments must match any existing broker declaration. The `lex.scheduler` 
 
 The scheduler commits the task and a unique occurrence before publishing, so competing polls cannot submit the same slot. On accepted publication it advances `last_run` to the logical slot and writes a `dispatched` log with `success: nil`. An explicit misfire skip advances the cursor without creating a task. A definite rejection marks the failed task and releases the slot for a later poll. A lost confirmation or an interruption between reservation and delivery recording leaves the slot reserved. Check the target and reconcile unresolved deliveries before retrying them.
 
-The next poll checks persisted task status and writes a separate outcome log. A completed interval waits for all transformed children and uses the observed completion time when the task has no terminal timestamp. An unknown outcome remains unresolved.
+The next poll checks persisted task status and writes a separate outcome log. A terminal task can resolve an interrupted publication without inventing a delivery timestamp. Late confirmations preserve the outcome and never rewind the cursor. A completed interval waits for all transformed children and uses the observed completion time when the task has no terminal timestamp. An unknown outcome remains unresolved.
 
 ## Standalone client
 

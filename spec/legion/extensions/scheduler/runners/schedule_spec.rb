@@ -240,6 +240,43 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(0)
   end
 
+  it 'resumes after a completed task outlives its delivery bookkeeping' do
+    id = create_schedule
+    logs = Legion::Extensions::Scheduler::Data::Model::ScheduleLog
+    allow(logs).to receive(:create).and_raise(Sequel::DatabaseError, 'interrupted publisher')
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(deliveries.size).to eq(1)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id][:last_run]).to be_nil
+    allow(logs).to receive(:create).and_call_original
+    Legion::Data::Model::Task.first.update(status: 'task.completed')
+
+    restarted = Legion::Extensions::Scheduler::Client.new
+    expect(restarted.schedule_tasks(now: now + 1)).to include(success: true, recorded: 0)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id][:last_run]).to eq(now)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first.values)
+      .to include(status: 'task.completed', completed_at: now + 1, delivered_at: nil)
+    expect(logs.select_map(:status)).to eq(['task.completed'])
+    expect(restarted.schedule_tasks(now: now + 60)).to include(success: true, recorded: 1)
+    expect(deliveries.size).to eq(2)
+  end
+
+  it 'keeps the outcome and newer cursor when confirmation arrives after a concurrent poll' do
+    id = create_schedule
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **options|
+      publish.call(**options).tap do
+        next unless deliveries.one?
+
+        Legion::Data::Model::Task.first.update(status: 'task.completed')
+        expect(client.schedule_tasks(now: now + 60)).to include(success: true, recorded: 1)
+      end
+    end
+    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+    first = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.order(:id).first
+    expect(first.values).to include(status: 'task.completed', completed_at: now + 60, delivered_at: now)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id][:last_run]).to eq(now + 60)
+    expect(deliveries.size).to eq(2)
+  end
+
   it 'waits for the current task by default and records its outcome separately' do
     create_schedule
     expect(client.schedule_tasks(now: now)).to include(recorded: 1)

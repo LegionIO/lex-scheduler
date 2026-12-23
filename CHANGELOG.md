@@ -9,6 +9,7 @@
 - Honor registered runner routing keys. Reject disabled and local-only targets before recording or publishing work.
 - Accept the existing API and MCP insert shape with no name and a Unix epoch cursor. An absolute timestamp runs once, and catch-up starts at creation.
 - Preserve migration 007 and existing schedules, occurrence records and logs. Migration 008 completes the schema only on databases with the development variant of 007.
+- Resume scheduling after an interrupted publisher when the persisted task proves completion. A late confirmation preserves the outcome and cannot rewind the cursor.
 
 ### Changed
 - Require a connected Transport for publication. Keep task creation and occurrence reservation together, publish after commit, and advance the cursor on confirmed dispatch or an explicit skip.
