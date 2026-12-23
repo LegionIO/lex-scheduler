@@ -8,6 +8,7 @@
 - Restore `push_refresh`, `refresh`, unkeyed `send_task`, wrapped schedule arguments and top-level submission keywords. Explicit idempotency keys still deduplicate direct submissions.
 - Honor registered runner routing keys. Reject disabled and local-only targets before recording or publishing work.
 - Accept the existing API and MCP insert shape with no name and a Unix epoch cursor. An absolute timestamp runs once, and catch-up starts at creation.
+- Handle interval-to-cron edits and revised one-shot timestamps from API and MCP clients. A cadence change advances the definition version without clearing previous occurrences.
 - Preserve migration 007 and existing schedules, occurrence records and logs. Migration 008 completes the schema only on databases with the development variant of 007.
 - Resume scheduling after an interrupted publisher when the persisted task proves completion. A late confirmation preserves the outcome and cannot rewind the cursor.
 

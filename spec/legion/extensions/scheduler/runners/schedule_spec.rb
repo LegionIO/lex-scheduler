@@ -67,6 +67,60 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     expect(deliveries.size).to eq(1)
   end
 
+  it 'does not repeat a completed legacy one-shot with only a cursor and no occurrence row' do
+    create_schedule(interval: nil, cron: '2026-10-30 12:00:00 UTC', last_run: now)
+    expect(client.schedule_tasks(now: now + 3600)).to include(success: true, recorded: 0)
+    expect(deliveries).to be_empty
+  end
+
+  it 'does not rewind the cursor when a revised one-shot is already overdue' do
+    id = create_schedule(interval: nil, cron: '2026-10-30 12:00:00 UTC')
+    expect(client.schedule_tasks(now: now)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.first.update(status: 'task.completed')
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+    schedule.update(cron: '2026-10-30 11:59:00 UTC')
+    expect(client.schedule_tasks(now: now + 1)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.last.update(status: 'task.completed')
+    expect(client.schedule_tasks(now: now + 2)[:recorded]).to eq(0)
+    expect(schedule.refresh[:last_run]).to eq(now)
+  end
+
+  it 'runs a changed one-shot once per definition while preserving prior occurrences' do
+    id = create_schedule(interval: nil, cron: '2026-10-30 12:00:00 UTC')
+    expect(client.schedule_tasks(now: now)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.first.update(status: 'task.completed')
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+    change = { cron: '2026-10-30 12:01:00 UTC' }
+    schedule.update(change)
+    expect(schedule[:definition_version]).to eq(2)
+    expect(client.schedule_tasks(now: now + 59)[:recorded]).to eq(0)
+    expect(client.schedule_tasks(now: now + 60)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.last.update(status: 'task.completed')
+    schedule.refresh.update(change)
+    expect(schedule[:definition_version]).to eq(2)
+    expect(client.schedule_tasks(now: now + 61)[:recorded]).to eq(0)
+    expect(deliveries.map { |_, _, payload| payload[:definition_version] }).to eq([1, 2])
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.count).to eq(2)
+  end
+
+  it 'replaces a single cadence field for API and MCP partial updates' do
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[create_schedule]
+    schedule.update(cron: '*/5 * * * *')
+    expect(schedule.refresh.values).to include(interval: nil, cron: '*/5 * * * *', definition_version: 2)
+    schedule.update(interval: 120)
+    expect(schedule.refresh.values).to include(interval: 120, cron: nil, definition_version: 3)
+    schedule.update(active: false)
+    expect(schedule.refresh[:definition_version]).to eq(3)
+  end
+
+  it 'keeps explicit version numbers and reports conflicting definitions' do
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[create_schedule]
+    schedule.update(interval: 120, cron: '*/5 * * * *', definition_version: 8)
+    expect(schedule.refresh[:definition_version]).to eq(8)
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(deliveries).to be_empty
+  end
+
   it 'does not dispatch an inactive schedule' do
     create_schedule(active: false)
     expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 0)

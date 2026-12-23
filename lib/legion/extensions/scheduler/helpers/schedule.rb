@@ -59,6 +59,10 @@ module Legion
             raise Legion::Extensions::Scheduler::InvalidSchedule, "invalid schedule expression: #{cron.inspect}"
           end
 
+          def schedule_key_prefix(schedule:)
+            "schedule:#{schedule[:id]}:#{schedule[:definition_version]}:"
+          end
+
           def schedule_due_times(schedule:, parsed:, policy:, now:, latest: nil)
             if policy[:basis] == 'completed'
               raise Legion::Extensions::Scheduler::InvalidSchedule, 'completed intervals require a duration' unless parsed.is_a?(Numeric)
@@ -73,10 +77,7 @@ module Legion
 
             # The API and MCP use the Unix epoch as the never-run sentinel.
             schedule = schedule.merge(last_run: nil) if schedule[:last_run]&.to_time == Time.at(0)
-            if parsed.respond_to?(:to_t)
-              due = parsed.to_t
-              return !schedule[:last_run] && due <= now ? [due] : []
-            end
+            return schedule_one_shot_times(schedule: schedule, due: parsed.to_t, latest: latest, now: now) if parsed.respond_to?(:to_t)
 
             anchor = (schedule[:last_run] || schedule[:created]).to_time
             if parsed.is_a?(Numeric)
@@ -85,6 +86,15 @@ module Legion
             else
               schedule_cron_times(schedule: schedule, cron: parsed, anchor: anchor, misfire: policy[:misfire], now: now)
             end
+          end
+
+          def schedule_one_shot_times(schedule:, due:, latest:, now:)
+            return [] if due > now
+            return [] if latest && latest[:occurrence_key].start_with?(schedule_key_prefix(schedule: schedule))
+            # Schedules that already ran on 0.3 only have a cursor.
+            return [] if !latest && schedule[:last_run] && schedule[:last_run].to_time >= due
+
+            [due]
           end
 
           def schedule_interval_times(due:, interval:, misfire:, now:)

@@ -33,7 +33,7 @@ module Legion
           # Commit the version check and unique slot before sending so consumers
           # see the task and no database connection waits on the broker.
           def schedule_claim(schedule:, scheduled_at:, now:, skip:)
-            key = "schedule:#{schedule[:id]}:#{schedule[:definition_version]}:#{scheduled_at.getutc.iso8601(6)}"
+            key = "#{schedule_key_prefix(schedule: schedule)}#{scheduled_at.getutc.iso8601(6)}"
             data_connection.transaction do
               claim = models_class::Schedule.where(id: schedule[:id], active: true, lock_version: schedule[:lock_version],
                                                    definition_version: schedule[:definition_version])
@@ -96,7 +96,8 @@ module Legion
                                                  status: outcome[:status], created: outcome[:completed_at] || now)
               end
             end
-            occurrences.reverse_order(:scheduled_at, :id).first
+            # Replacing a one-shot may place the new expression before a prior slot.
+            occurrences.reverse_order(:id).first
           end
 
           def schedule_task_outcome(task:, depth:, now:)

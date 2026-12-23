@@ -30,7 +30,7 @@ Set either a positive integer `interval` in seconds or a `cron` expression that 
 
 Use `payload` for a JSON object of business arguments. Legacy payloads wrapping `args` with optional `debug`, `function`, `function_id` or `runner_class` are unwrapped. Only the stored target determines the route. Set `context` separately for canonical metadata such as lineage, correlation, worker, tenant, debug and transformation options. The scheduler assigns the task and occurrence identity and rejects disabled or local-only targets.
 
-Optional schedule fields include `transformation`, `task_ttl` in milliseconds and per-schedule `interval_basis`, `overlap_policy` and `misfire_policy`. Increment `definition_version` when materially changing a schedule. Deactivation stops new submissions while task outcomes continue to be reconciled.
+Optional schedule fields include `transformation`, `task_ttl` in milliseconds and per-schedule `interval_basis`, `overlap_policy` and `misfire_policy`. Updating only `cron` replaces an interval and updating only `interval` replaces a cron. A cadence change increments `definition_version` unless the caller supplies it explicitly. A revised one-shot runs once under that new version. Deactivation stops new submissions while task outcomes continue to be reconciled.
 
 ## Settings
 

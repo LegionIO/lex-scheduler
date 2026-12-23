@@ -18,6 +18,20 @@ module Legion
               end
               super
             end
+
+            # API and MCP use the standard Sequel update(hash) signature and
+            # send only the fields being changed. A new cadence replaces the old one.
+            def update(attributes)
+              changes = attributes.transform_keys(&:to_sym)
+              changes[:interval] = nil if !changes[:cron].to_s.strip.empty? && !changes.key?(:interval)
+              changes[:cron] = nil if changes[:interval] && !changes.key?(:cron)
+              super(changes)
+            end
+
+            def before_update
+              self[:definition_version] += 1 if changed_columns.intersect?(%i[cron interval]) && !changed_columns.include?(:definition_version)
+              super
+            end
           end
         end
       end
