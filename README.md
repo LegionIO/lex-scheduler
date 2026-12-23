@@ -58,6 +58,8 @@ The scheduler commits the task and a unique occurrence before publishing, so com
 
 The next poll checks persisted task status and writes a separate outcome log. A terminal task can resolve an interrupted publication without inventing a delivery timestamp. Late confirmations preserve the outcome and never rewind the cursor. A completed interval waits for all transformed children and uses the observed completion time when the task has no terminal timestamp. An unknown outcome remains unresolved.
 
+For a multiplied task, Scheduler waits until all children have terminal outcomes. A failure takes precedence over cancellation, then a skip. Only a fully completed group records success. Check the outcome log’s `status` to distinguish `task.skipped`, `task.cancelled` and `task.failed`.
+
 ## Standalone client
 
 Initialize Data and Transport, run migrations and load the target and scheduler models before dispatching work.
@@ -75,6 +77,8 @@ client.send_task(function_id: 42, args: { account_id: 123 }, idempotency_key: 'r
 ## Operating modes
 
 With a connected cache, use `ModeScheduler#evaluate_mode`, `ModeTransition#transition(mode:, force: false)` or `EmergencyPromotion#promote(event_type:)`. Mode transitions protect critical tasks unless forced.
+
+Transition and promotion accept both string and symbol keywords. A missing mode or event type returns `nil` without accessing the cache. Unsupported modes still raise an argument error.
 
 The defaults for `modes` and `mode_schedule` use local time. Active runs from 08–17, idle from 18–21, dream from 22–05 and maintenance from 06–07. The first matching configured mode wins. Both `default_mode` and `emergency_mode` default to `active`. The default `emergency_patterns` are `extinction` and `consent_violation`. The default `mode_cache_ttl_seconds` is 3600.
 

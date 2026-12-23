@@ -6,6 +6,8 @@
 - Dispatch scheduled tasks through released Data models and Transport messages. Tasker’s unreleased execution outbox is no longer required.
 - Restore the `scheduler.schedule` queue declaration, its single active consumer and 5,000 ms message lifetime. Bind both the legacy refresh route and the generated runner routes.
 - Restore `push_refresh`, `refresh`, unkeyed `send_task`, wrapped schedule arguments and top-level submission keywords. Explicit idempotency keys still deduplicate direct submissions.
+- Accept both string and symbol keywords for mode transitions and emergency promotions. Missing modes and event types retain the 0.3 no-op behavior.
+- Keep skipped and cancelled children distinct from failures in schedule outcomes. A real failure still takes precedence over both.
 - Honor registered runner routing keys. Reject disabled and local-only targets before recording or publishing work.
 - Accept the existing API and MCP insert shape with no name and a Unix epoch cursor. An absolute timestamp runs once, and catch-up starts at creation.
 - Handle interval-to-cron edits and revised one-shot timestamps from API and MCP clients. A cadence change advances the definition version without clearing previous occurrences.

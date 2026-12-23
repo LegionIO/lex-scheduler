@@ -354,6 +354,43 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     expect(client.schedule_tasks(now: now + 130)).to include(recorded: 1)
   end
 
+  %w[task.skipped task.cancelled task.failed].each do |status|
+    it "preserves #{status} and starts the next interval after that terminal outcome" do
+      create_schedule(interval_basis: 'completed')
+      client.schedule_tasks(now: now)
+      task = Legion::Data::Model::Task.first
+      task.update(status: status, updated: now + 2)
+      expect(client.schedule_tasks(now: now + 61)).to include(recorded: 0)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first.values)
+        .to include(status: status, completed_at: now + 2)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: task.id).order(:id).select_map(:status))
+        .to eq(['dispatched', status])
+      expect(client.schedule_tasks(now: now + 62)).to include(recorded: 1)
+    end
+  end
+
+  {
+    %w[task.completed task.skipped]                => 'task.skipped',
+    %w[skipped cancelled]                          => 'task.cancelled',
+    %w[task.skipped task.cancelled task.exception] => 'task.failed'
+  }.each do |statuses, expected|
+    it "reports #{expected} for a multiplied task with #{statuses.join(', ')}" do
+      create_schedule(interval_basis: 'completed')
+      client.schedule_tasks(now: now)
+      parent = Legion::Data::Model::Task.first
+      parent.update(status: 'task.multiplied', updated: now)
+      statuses.each do |status|
+        Legion::Data::Model::Task.create(parent_id: parent.id, status: status, updated: now + 3)
+      end
+      expect(client.schedule_tasks(now: now + 4)).to include(recorded: 0)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first.values)
+        .to include(status: expected, completed_at: now + 3)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: parent.id).order(:id).select_map(:status))
+        .to eq(['dispatched', expected])
+      expect(client.schedule_tasks(now: now + 63)).to include(recorded: 1)
+    end
+  end
+
   it 'keeps unknown execution outcomes unresolved without logging them repeatedly' do
     create_schedule(interval_basis: 'completed')
     client.schedule_tasks(now: now)

@@ -120,9 +120,20 @@ module Legion
             return if outcomes.any?(&:nil?)
             return { completed_at: nil, status: task_status(name: :unknown), success: false } if outcomes.any? { |outcome| outcome[:completed_at].nil? }
 
-            success = outcomes.all? { |outcome| outcome[:success] }
+            status = schedule_fanout_status(outcomes: outcomes)
             { completed_at: ([completed_at] + outcomes.map { |outcome| outcome[:completed_at] }).max,
-              success: success, status: task_status(name: success ? :completed : :failed) }
+              success: status == :completed, status: task_status(name: status) }
+          end
+
+          def schedule_fanout_status(outcomes:)
+            statuses = outcomes.filter_map { |outcome| outcome[:status] unless outcome[:success] }
+            return :completed if statuses.empty?
+
+            cancelled = [task_status(name: :cancelled), 'cancelled', 'canceled']
+            skipped = [task_status(name: :skipped), 'skipped']
+            return :failed unless (statuses - cancelled - skipped).empty?
+
+            statuses.intersect?(cancelled) ? :cancelled : :skipped
           end
         end
       end
