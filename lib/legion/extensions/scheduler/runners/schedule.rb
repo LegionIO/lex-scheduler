@@ -1,57 +1,96 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/scheduler/helpers/schedule'
+require 'legion/extensions/scheduler/helpers/occurrence'
 require 'legion/transport'
 require 'legion/transport/messages/dynamic'
 require 'legion/transport/messages/subtask'
+require 'legion/extensions/scheduler/transport/messages/refresh'
 
 module Legion
   module Extensions
     module Scheduler
       module Runners
         module Schedule
-          extend self # rubocop:disable Style/ModuleFunction -- Client includes these public runner methods.
+          extend self # -- Client includes these public runner methods.
 
           include Legion::Extensions::Scheduler::Helpers::Schedule
+          include Legion::Extensions::Scheduler::Helpers::Occurrence
+
+          def push_refresh(**)
+            Legion::Extensions::Scheduler::Transport::Messages::Refresh.new.publish
+          end
+
+          # Compatibility for queued 0.3 refreshes. The singleton actor controls polling.
+          def refresh(**); end
 
           def schedule_tasks(now: Time.now, **)
             result = { success: true, recorded: 0, skipped: 0, errors: [] }
-            models_class::Schedule.where(active: true).each do |row|
-              schedule = row.values
-              policy = schedule_policy(schedule: schedule)
-              parsed = schedule_parse(schedule: schedule)
-              schedule_due_times(schedule: schedule, parsed: parsed, policy: policy, now: now).each do |scheduled_at|
-                skipped = policy[:misfire] == 'skip' && now - scheduled_at > settings[:misfire_grace_seconds]
-                unless skipped
-                  dispatched = send_task(function_id: schedule[:function_id],
-                                         args: schedule_json_hash(value: schedule[:payload], field: :payload),
-                                         context: schedule_json_hash(value: schedule[:context], field: :context),
-                                         transformation: schedule[:transformation], expiration: schedule[:task_ttl])
-                  models_class::ScheduleLog.create(schedule_id: schedule[:id], task_id: dispatched[:task][:id],
-                                                   function_id: schedule[:function_id], success: nil, status: 'dispatched', created: now)
-                end
-                row.update(last_run: scheduled_at, updated: now)
-                result[skipped ? :skipped : :recorded] += 1
-              end
-            rescue StandardError => e
-              handle_exception(e, level: :error, handled: true, schedule_id: row.values[:id])
+            raise ArgumentError, 'scheduler and task storage must share a database' unless models_class::Schedule.db.equal?(data_connection)
+
+            models_class::Schedule.all.each do |row|
+              schedule_record_due(schedule: row.values, result: result, now: now)
+            rescue Legion::Extensions::Scheduler::InvalidSchedule, Legion::JSON::ParseError, Sequel::Error,
+                   Legion::Transport::PublishRejected, Legion::Transport::PayloadTooLarge, Legion::Transport::EncryptionNotReady,
+                   Legion::Transport::TenantQuota::QuotaExceededError => e
+              handle_exception(e, level: :error, operation: :schedule_tasks, schedule_id: row[:id])
               result[:success] = false
-              result[:errors] << { schedule_id: row.values[:id], error: e.message }
+              result[:errors] << { schedule_id: row[:id], error: e.message }
             end
             result
           end
 
-          def send_task(function_id:, args: {}, context: {}, transformation: nil, expiration: nil, **)
+          def send_task(function_id:, args: {}, context: {}, transformation: nil, expiration: nil, idempotency_key: nil, **opts)
+            metadata = Legion::Transport::Task::Protocol::METADATA_FIELDS
             raise ArgumentError, 'args must be a Hash' unless args.is_a?(Hash)
             raise ArgumentError, 'context must be a Hash' unless context.is_a?(Hash)
+            raise ArgumentError, 'idempotency_key must not be empty' if !idempotency_key.nil? && idempotency_key.to_s.strip.empty?
 
-            options = schedule_envelope(function_id: function_id, args: args, context: context,
+            args = opts.except(*metadata, *Legion::Transport::Message::ENVELOPE_KEYS) if args.empty?
+            options = schedule_envelope(function_id: function_id, args: args, context: opts.slice(*metadata).merge(context),
                                         transformation: transformation, expiration: expiration)
-            task = Legion::Data::Model::Task.create(schedule_task_values(options: options))
-            options[:task_id] = task.values[:id]
-            message_class = options.key?(:transformation) ? Legion::Transport::Messages::SubTask : Legion::Transport::Messages::Dynamic
-            message_class.new(**options).publish!
-            { success: true, task: task.values }
+            submission = schedule_submission(options: options, idempotency_key: idempotency_key)
+            schedule_publish(task: submission[:task], options: options) if submission[:created]
+            { success: true, created: submission[:created], task: submission[:task].values,
+              status: Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:recorded) }
+          end
+
+          private
+
+          def schedule_submission(options:, idempotency_key:)
+            values = schedule_task_values(options: options)
+            return { task: Legion::Data::Model::Task.create(values), created: true } if idempotency_key.nil?
+
+            function_id = options[:function_id]
+            key = Legion::Data::Model::Task.idempotency_key_for({ scheduler: idempotency_key, function_id: function_id })
+            transaction_options = data_connection.database_type == :sqlite ? { mode: :immediate } : {}
+            data_connection.transaction(**transaction_options) do
+              Legion::Data::Model::Function.where(id: function_id).for_update.first
+              existing = Legion::Data::Model::Task.first(idempotency_key: key)
+              next { task: existing, created: false } if existing
+
+              { task: Legion::Data::Model::Task.create(values.merge(idempotency_key: key)), created: true }
+            end
+          end
+
+          def schedule_publish(task:, options:, occurrence: nil)
+            message = options.key?(:transformation) ? Legion::Transport::Messages::SubTask : Legion::Transport::Messages::Dynamic
+            message.new(**options, task_id: task[:id]).publish!
+          rescue Legion::Transport::PublishRejected => e
+            schedule_release(task: task, occurrence: occurrence) if %i[unroutable nacked].include?(e.result[:status])
+            raise
+          rescue Legion::Transport::PayloadTooLarge, Legion::Transport::EncryptionNotReady, Legion::Transport::TenantQuota::QuotaExceededError => e
+            schedule_release(task: task, occurrence: occurrence)
+            raise e
+          end
+
+          # Only a definite rejection releases the slot. A lost broker confirmation
+          # is ambiguous, so a second poll must not publish the same work again.
+          def schedule_release(task:, occurrence:)
+            data_connection.transaction do
+              task.update(status: task_status(name: :failed), idempotency_key: nil)
+              occurrence&.delete
+            end
           end
         end
       end

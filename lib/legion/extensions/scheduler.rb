@@ -11,7 +11,13 @@ module Legion
     module Scheduler
       extend Legion::Extensions::Core if Legion::Extensions.const_defined? :Core, false
 
-      # Migrations 001-007 ship under scheduler/data/migrations; the reminder cop does not inspect the filesystem.
+      class InvalidSchedule < ArgumentError; end
+
+      OCCURRENCE_STATUSES = {
+        recorded: 'schedule.recorded', delivered: 'schedule.delivered', skipped: 'schedule.skipped'
+      }.freeze
+
+      # Migrations 001-008 ship under scheduler/data/migrations; the reminder cop does not inspect the filesystem.
       def self.data_required? # rubocop:disable Legion/Extension/DataRequiredWithoutMigrations
         true
       end
@@ -19,6 +25,10 @@ module Legion
       def self.default_settings
         {
           poll_interval_seconds:  1,
+          schedule_queue:         { single_active_consumer: true, message_ttl_ms: 5000 },
+          interval_basis:         'scheduled',
+          overlap_policy:         'forbid',
+          execution:              { max_depth: 100 },
           misfire_policy:         'coalesce',
           misfire_grace_seconds:  60,
           max_catch_up:           100,

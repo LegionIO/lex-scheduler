@@ -10,6 +10,7 @@ require 'legion/settings'
 Legion::Settings.loader = Legion::Settings::Loader.new
 require 'legion/json'
 require 'legion/data'
+require 'legion/cache'
 require 'sequel/extensions/migration'
 
 Legion::Logging.setup(level: 'fatal', async: false)
@@ -26,7 +27,8 @@ Sequel::Model.db = SCHEDULER_SPEC_DB
 end
 data_migrations = File.join(Gem.loaded_specs.fetch('legion-data').full_gem_path, 'lib/legion/data/migrations')
 %w[004_add_extensions 005_add_runners 006_add_functions 008_add_tasks 009_add_digital_workers 021_add_archive_tables 031_add_task_depth
-   032_add_task_cancelled_at 033_add_task_delay 075_add_task_idempotency].each do |migration|
+   032_add_task_cancelled_at 033_add_task_delay 049_add_remote_invocable_to_functions
+   057_add_routing_key_to_runners 075_add_task_idempotency].each do |migration|
   load File.join(data_migrations, "#{migration}.rb")
   Sequel::Migration.descendants.pop.apply(SCHEDULER_SPEC_DB, :up)
 end
@@ -41,6 +43,7 @@ require 'legion/transport'
 require 'legion/extensions/scheduler'
 require 'legion/extensions/scheduler/data/models/schedule'
 require 'legion/extensions/scheduler/data/models/schedule_log'
+require 'legion/extensions/scheduler/data/models/schedule_occurrence'
 require 'legion/extensions/scheduler/client'
 
 Legion::Transport::Spool.setup(directory: File.join(SCHEDULER_SPEC_DIRECTORY, 'spool'))
@@ -58,15 +61,19 @@ RSpec.configure do |config|
   end
   config.before do
     Legion::Transport::Local.reset!
-    %i[schedule_logs schedules tasks functions runners extensions].each do |table|
-      SCHEDULER_SPEC_DB[table].delete
-    end
+    Legion::Extensions::Scheduler::Data::Model::ScheduleLog.dataset.delete
+    Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.dataset.delete
+    Legion::Extensions::Scheduler::Data::Model::Schedule.dataset.delete
+    Legion::Data::Model::Task.dataset.delete
+    Legion::Data::Model::Function.dataset.delete
+    Legion::Data::Model::Runner.dataset.delete
+    Legion::Data::Model::Extension.dataset.delete
     Legion::Settings[:extensions][:scheduler] = Legion::Extensions::Scheduler.default_settings
     Legion::Settings[:transport][:messages][:encrypt] = false
   end
   config.after(:suite) do
     Legion::Transport::Connection.shutdown
-    Legion::Cache.shutdown if defined?(Legion::Cache) && Legion::Cache.connected?
+    Legion::Cache.shutdown if Legion::Cache.connected?
     SCHEDULER_SPEC_DB.disconnect
     FileUtils.remove_entry(SCHEDULER_SPEC_DIRECTORY)
   end

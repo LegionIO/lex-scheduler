@@ -1,12 +1,14 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/actors/singleton'
+
 module Legion
   module Extensions
     module Scheduler
       module Actor
         # The instance time method resolves current settings instead of freezing a DSL literal at load time.
         class RunScheduler < Legion::Extensions::Actors::Every # rubocop:disable Legion/Extension/EveryActorRequiresTime -- time reads live settings.
-          include Legion::Extensions::Actors::Singleton if defined?(Legion::Extensions::Actors::Singleton)
+          include Legion::Extensions::Actors::Singleton
 
           def time
             settings[:poll_interval_seconds]

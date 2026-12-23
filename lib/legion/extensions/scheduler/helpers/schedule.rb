@@ -5,7 +5,6 @@ require 'time'
 require 'legion/extensions/scheduler'
 require 'legion/json/helper'
 require 'legion/data'
-require 'legion/data/models/task'
 require 'legion/data/helper'
 
 module Legion
@@ -25,11 +24,17 @@ module Legion
           end
 
           def schedule_policy(schedule:)
-            policy = { misfire: schedule[:misfire_policy] || settings[:misfire_policy] }
-            raise ArgumentError, 'unsupported misfire_policy' unless %w[coalesce skip catch_up].include?(policy[:misfire])
-            raise ArgumentError, 'max_catch_up must be a positive Integer' unless settings[:max_catch_up].is_a?(Integer) && settings[:max_catch_up].positive?
+            policy = { basis:   schedule[:interval_basis] || settings[:interval_basis],
+                       overlap: schedule[:overlap_policy] || settings[:overlap_policy],
+                       misfire: schedule[:misfire_policy] || settings[:misfire_policy] }
+            raise Legion::Extensions::Scheduler::InvalidSchedule, 'unsupported interval_basis' unless %w[scheduled completed].include?(policy[:basis])
+            raise Legion::Extensions::Scheduler::InvalidSchedule, 'unsupported overlap_policy' unless %w[allow forbid].include?(policy[:overlap])
+            raise Legion::Extensions::Scheduler::InvalidSchedule, 'unsupported misfire_policy' unless %w[coalesce skip catch_up].include?(policy[:misfire])
+            unless settings[:max_catch_up].is_a?(Integer) && settings[:max_catch_up].positive?
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'max_catch_up must be a positive Integer'
+            end
             unless settings[:misfire_grace_seconds].is_a?(Numeric) && settings[:misfire_grace_seconds] >= 0
-              raise ArgumentError, 'misfire_grace_seconds must be nonnegative'
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'misfire_grace_seconds must be nonnegative'
             end
 
             policy
@@ -39,22 +44,35 @@ module Legion
             interval = schedule[:interval]
             cron = schedule[:cron]
             if interval
-              raise ArgumentError, 'specify interval or cron, not both' unless cron.nil? || cron.empty?
-              raise ArgumentError, 'interval must be a positive Integer' unless interval.is_a?(Integer) && interval.positive?
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'specify interval or cron, not both' unless cron.nil? || cron.empty?
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'interval must be a positive Integer' unless interval.is_a?(Integer) && interval.positive?
 
               return interval
             end
-            raise ArgumentError, 'cron must be a nonempty String' unless cron.is_a?(String) && !cron.strip.empty?
+            raise Legion::Extensions::Scheduler::InvalidSchedule, 'cron must be a nonempty String' unless cron.is_a?(String) && !cron.strip.empty?
 
             parsed = (@fugit || Fugit).parse(cron)
             return parsed.to_sec if parsed.respond_to?(:to_sec) && parsed.to_sec.positive?
             return parsed if parsed.respond_to?(:previous_time) && parsed.respond_to?(:next_time)
             return parsed if parsed.respond_to?(:to_t)
 
-            raise ArgumentError, "invalid schedule expression: #{cron.inspect}"
+            raise Legion::Extensions::Scheduler::InvalidSchedule, "invalid schedule expression: #{cron.inspect}"
           end
 
-          def schedule_due_times(schedule:, parsed:, policy:, now:)
+          def schedule_due_times(schedule:, parsed:, policy:, now:, latest: nil)
+            if policy[:basis] == 'completed'
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'completed intervals require a duration' unless parsed.is_a?(Numeric)
+
+              if latest && latest[:task_id]
+                return [] unless latest[:completed_at]
+
+                due = latest[:completed_at].to_time + parsed
+                return due <= now ? [due] : []
+              end
+            end
+
+            # The API and MCP use the Unix epoch as the never-run sentinel.
+            schedule = schedule.merge(last_run: nil) if schedule[:last_run]&.to_time == Time.at(0)
             if parsed.respond_to?(:to_t)
               due = parsed.to_t
               return !schedule[:last_run] && due <= now ? [due] : []
@@ -95,29 +113,61 @@ module Legion
 
           def schedule_json_hash(value:, field:)
             parsed = value.nil? ? {} : json_load(value)
-            raise ArgumentError, "schedule #{field} must decode to a Hash" unless parsed.is_a?(Hash)
+            raise Legion::Extensions::Scheduler::InvalidSchedule, "schedule #{field} must decode to a Hash" unless parsed.is_a?(Hash)
 
             parsed
           end
 
+          def schedule_inputs(schedule:)
+            args = schedule_json_hash(value: schedule[:payload], field: :payload)
+            context = schedule_json_hash(value: schedule[:context], field: :context)
+            # 0.3 accepted a wrapped argument hash. Only debug may be forwarded
+            # from that format. The stored function still owns the route.
+            if args[:args].is_a?(Hash) && (args.keys - %i[args debug function function_id runner_class]).empty?
+              context = args.slice(:debug).merge(context)
+              args = args[:args]
+            end
+            { args: args, context: context }
+          end
+
           def schedule_envelope(function_id:, args:, context:, transformation:, expiration:)
             function = Legion::Data::Model::Function[function_id]
-            raise ArgumentError, "schedule target function #{function_id.inspect} does not exist" unless function
+            raise Legion::Extensions::Scheduler::InvalidSchedule, "schedule target function #{function_id.inspect} does not exist" unless function
+
+            runner = function.runner
+            extension = runner.extension
+            unless function[:active] && function[:remote_invocable] && runner[:active] && extension[:active]
+              raise Legion::Extensions::Scheduler::InvalidSchedule, "schedule target function #{function_id} is disabled or local-only"
+            end
 
             metadata = Legion::Transport::Task::Protocol::METADATA_FIELDS
-            options = context.each_with_object({}) do |(key, value), selected|
-              selected[key.to_sym] = value if metadata.include?(key.to_sym)
-            end
-            options.reject! { |key, _| %i[task_id schedule_id occurrence_id definition_version].include?(key) }
+            options = context.transform_keys(&:to_sym).slice(*metadata)
+            options = options.except(:task_id, :attempt_id, :execution_token, :schedule_id, :occurrence_id, :definition_version)
             options.merge!(function_id: function_id, function: function.values[:name], args: args)
-            options[:runner_class] = function.runner.values[:namespace]
-            options[:runner_routing_key] = "#{function.runner.extension.values[:name]}.#{function.runner.values[:name]}.#{function.values[:name]}"
+            options[:runner_class] = runner[:namespace]
+            prefix = runner[:routing_key]
+            if prefix.to_s.strip.empty?
+              exchange = extension[:exchange].to_s.strip.empty? ? extension[:name] : extension[:exchange]
+              queue = runner[:queue].to_s.strip.empty? ? runner[:name] : runner[:queue]
+              prefix = "#{exchange}.#{queue}"
+            end
+            options[:runner_routing_key] = "#{prefix}.#{function[:name]}"
+            options[:routing_key] = options[:runner_routing_key]
             options[:expiration] = expiration unless expiration.nil?
-            if transformation && !transformation.strip.empty?
+            if schedule_transform?(template: transformation)
               options[:transformation] = transformation
               options[:routing_key] = task_route(name: :transform)
             end
             options
+          end
+
+          def schedule_transform?(template:)
+            case template
+            when nil then false
+            when String then !template.strip.empty?
+            when Array, Hash then !template.empty?
+            else raise Legion::Extensions::Scheduler::InvalidSchedule, 'transformation must be a String, Hash or Array'
+            end
           end
 
           def schedule_task_values(options:)

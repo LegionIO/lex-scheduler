@@ -1,29 +1,38 @@
 # Changelog
 
-## [0.4.0] - 2026-10-30
+## [0.4.1] - 2026-12-23
 
-### Breaking changes
-- `send_task` requires `function_id:` and accepts business input through `args:` and canonical metadata through `context:`. It returns `{ success: true, task: task.values }`; it is not a transport-message return value or an idempotent outbox operation. Publication and database errors propagate from direct submissions.
-- Schedule `payload` is business input only; use the new `context` field for task metadata. Payload values can no longer replace the target function, routing identity, or new task ID.
-- Invalid schedules and unsupported misfire policies are reported as errors rather than falling through to dispatch. `schedule_tasks` returns a result Hash with accepted-dispatch counts and per-schedule errors; schedule logs do not claim execution success.
-- Interval cadence follows logical scheduled-time slots rather than the wall-clock time of each poll. `last_run` records that slot, and missed slots follow the configured coalesce/skip/catch-up policy. Do not run competing polls expecting distributed deduplication.
-- `push_refresh`, the no-op `refresh` method, refresh actor/message/queue, and custom `SendTask` message are removed. Call `schedule_tasks` for an explicit poll; configure transport because dispatch now publishes directly.
-- Apply Scheduler migration `007_schedule_context` and the required Data migrations before starting the upgraded actors. No occurrence claims, leases, or task-execution outbox API are provided.
-
-### Added
-- Canonical metadata in a separate schedule `context` field, preserving business payloads without allowing target overrides.
-- Bounded misfire policies and real SQLite/in-process transport coverage for cron, interval, one-shot and direct publication.
+### Fixed
+- Dispatch scheduled tasks through released Data models and Transport messages. Tasker’s unreleased execution outbox is no longer required.
+- Restore the `scheduler.schedule` queue declaration, its single active consumer and 5,000 ms message lifetime. Bind both the legacy refresh route and the generated runner routes.
+- Restore `push_refresh`, `refresh`, unkeyed `send_task`, wrapped schedule arguments and top-level submission keywords. Explicit idempotency keys still deduplicate direct submissions.
+- Honor registered runner routing keys. Reject disabled and local-only targets before recording or publishing work.
+- Accept the existing API and MCP insert shape with no name and a Unix epoch cursor. An absolute timestamp runs once, and catch-up starts at creation.
+- Preserve migration 007 and existing schedules, occurrence records and logs. Migration 008 completes the schema only on databases with the development variant of 007.
 
 ### Changed
-- Create tasks through the existing Sequel Task model and publish directly through canonical Dynamic/SubTask messages.
-- Advance `last_run` only after accepted publication (or an explicit misfire skip); schedule logs report dispatch, not task completion.
-- Standalone parser injection controls schedule parsing; all runners use settings/logging/cache helpers and return Hashes.
-- Require legion-settings 1.4.5, legion-data 1.11.0 and legion-transport 1.4.32. Require transport during extension loading for direct publication. Use local core checkouts during development.
-- Read live extension settings through framework-injected helpers; register defaults at root `scheduler.rb` boot instead of during standalone client initialization.
-- Use released Transport in CI and the current Data companion revision; retain the existing parser and model-namespace client APIs.
+- Require a connected Transport for publication. Keep task creation and occurrence reservation together, publish after commit, and advance the cursor on confirmed dispatch or an explicit skip.
+- Release rejected slots for a later poll. Hold ambiguous confirmations for reconciliation to avoid duplicate delivery.
+- Keep overlap, completion and bounded catch-up policies. Reconcile terminal status through the Task model, including transformed children.
+- Test against published dependencies in CI. Standalone client loading no longer opens a task model before database setup.
+
+## [0.4.0] - 2026-10-30
+
+### Added
+- Atomic schedule occurrence claims with durable task/outbox creation in migration 007.
+- Configurable interval basis, overlap and bounded misfire policies; completion tracking reads persisted task outcomes, including transformed fanout.
+- Canonical metadata in a separate schedule `context` field, preserving business payloads without allowing target overrides.
+- Real SQLite/task-substrate integration coverage for races, invalid definitions, rollback, recovery and completion.
+
+### Changed
+- `last_run` records the logical occurrence cursor, not broker delivery or runner completion.
+- Scheduler dispatch is exclusively via the lex-tasker durable outbox relay; direct submissions require `idempotency_key:`.
+- Standalone parser injection now controls schedule parsing; all runners use settings/logging/cache helpers and return Hashes.
+- Require legion-settings 1.4.5, legion-data 1.11.0 with migration 144, legion-transport 1.4.32, and lex-tasker 0.4.0.
+- Keep ancestry bounds in Scheduler-local settings; use immutable Transport task-protocol and Scheduler occurrence identities so local settings cannot reinterpret durable outcomes.
+- Read live extension settings through framework-injected helpers; standalone clients use the standard settings helper and boot-time default registration.
 
 ### Removed
-- Pending-PR occurrence tables, locks, claims, completion reconciliation and execution outbox coordination; no Tasker runtime dependency.
 - Obsolete no-op refresh actor/message/queue and custom SendTask message; canonical task envelopes serve both direct and transform routes.
 - Mock framework/spec scaffolding and tests that only restated implementation defaults.
 
