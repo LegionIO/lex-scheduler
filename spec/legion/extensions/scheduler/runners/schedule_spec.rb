@@ -510,6 +510,62 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(0)
   end
 
+  it 'identifies a confirmation timeout and advances only after the delivered poll reports a skip' do
+    scope = Legion::JSON.dump({ tenant_id: 'example', correlation_id: 'private-reference' })
+    id = create_schedule(interval: 120, overlap_policy: 'allow_one_stale', context: scope)
+    logs = Legion::Extensions::Scheduler::Data::Model::ScheduleLog
+    slots = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence
+    allow(client).to receive(:handle_exception).and_call_original
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **options|
+      receipt = publish.call(**options)
+      next receipt unless deliveries.one?
+
+      receipt.merge(status: :confirm_timeout, accepted: false, error: 'private-detail')
+    end
+
+    result = client.schedule_tasks(now: now + 28)
+    packet = deliveries.first.last
+    slot = slots.first
+    ids = { schedule_id: id, occurrence_id: slot.id, task_id: slot.task_id }
+    message = "confirm_timeout delivery=unknown schedule_id=#{id} occurrence_id=#{slot.id} task_id=#{slot.task_id}"
+    expect(packet).to include(**ids, tenant_id: 'example')
+    expect(result).to include(success: false, recorded: 0, errors: [ids.merge(error: message)])
+    expect(client).to have_received(:handle_exception).with(have_attributes(message: message), level: :error, operation: :schedule_tasks, **ids).once
+    expect(slot.values).to include(status: 'schedule.recorded', delivered_at: nil, completed_at: nil)
+    expect(logs.count).to eq(0)
+    expect(client.schedule_tasks(now: now + 32)).to include(recorded: 0)
+
+    Legion::Data::Model::Task[packet.fetch(:task_id)].update(status: 'task.skipped')
+    reader = Legion::Extensions::Scheduler::Client.new
+    expect(reader.schedule_tasks(now: now + 47)).to include(success: true, recorded: 0)
+    expect(slot.refresh.values).to include(status: 'task.skipped', completed_at: now + 47, delivered_at: nil)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id].last_run).to eq(now)
+    expect(reader.schedule_tasks(now: now + 119)).to include(recorded: 0)
+    expect(reader.schedule_tasks(now: now + 121)).to include(recorded: 1)
+    expect(reader.schedule_tasks(now: now + 122)).to include(recorded: 0)
+    expect(logs.where(task_id: slot.task_id).select_map(:status)).to eq(['task.skipped'])
+    expect(slots.order(:id).select_map(:scheduled_at)).to eq([now, now + 120])
+    expect(deliveries.map { |delivery| delivery.last[:task_id] }).to eq(slots.order(:id).select_map(:task_id))
+  end
+
+  it 'stops catch-up on the timed-out occurrence and still publishes the next independent schedule' do
+    stalled = create_schedule(created: now - 180, overlap_policy: 'allow', misfire_policy: 'catch_up')
+    other = create_schedule(name: 'other')
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **options|
+      receipt = publish.call(**options)
+      next receipt unless deliveries.last.last[:schedule_id] == stalled
+
+      receipt.merge(status: :confirm_timeout, accepted: false)
+    end
+    result = client.schedule_tasks(now: now)
+    expect(result).to include(success: false, recorded: 1)
+    expect(result[:errors]).to contain_exactly(include(schedule_id: stalled))
+    expect(deliveries.map { |delivery| delivery.last[:schedule_id] }).to contain_exactly(stalled, other)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.select_map(:schedule_id)).to eq([other])
+    expect(client.schedule_tasks(now: now + 30)).to include(recorded: 0)
+    expect(deliveries.size).to eq(2)
+  end
+
   it 'resumes after a completed task outlives its delivery bookkeeping' do
     id = create_schedule
     logs = Legion::Extensions::Scheduler::Data::Model::ScheduleLog

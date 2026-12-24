@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.5] - 2026-12-24
+
+### Fixed
+- Identify a timed-out publisher confirmation by schedule, occurrence and task in the error log and poll result. Keep delivery unknown until the original task reports an outcome, including a skip.
+
 ## [0.4.4] - 2026-12-24
 
 ### Fixed

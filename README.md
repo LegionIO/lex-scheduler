@@ -82,6 +82,13 @@ The scheduler commits the task and a unique occurrence before publishing, so com
 
 The next poll checks persisted task status and writes a separate outcome log. A terminal task can resolve an interrupted publication without inventing a delivery timestamp. Late confirmations preserve the outcome and never rewind the cursor. A completed interval waits for all transformed children and uses the observed completion time when the task has no terminal timestamp. An unknown outcome remains unresolved.
 
+For `confirm_timeout`, the error log and the poll's `errors` entry include
+`schedule_id`, `occurrence_id` and `task_id`. Use these IDs to check the
+original task. A worker may already have received the message. If that task
+later reports `task.skipped`, Scheduler records that outcome and advances the
+cursor without adding a `dispatched` log or filling in `delivered_at`. A
+timeout alone never releases a slot or requests another delivery.
+
 For a multiplied task, Scheduler waits until all children have terminal outcomes. A failure takes precedence over cancellation, then a skip. Only a fully completed group records success. Check the outcome log’s `status` to distinguish `task.skipped`, `task.cancelled` and `task.failed`.
 
 ## Standalone client

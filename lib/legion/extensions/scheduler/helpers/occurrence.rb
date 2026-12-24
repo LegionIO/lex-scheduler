@@ -26,6 +26,17 @@ module Legion
               break if !skip && (policy[:overlap] == 'forbid' || policy[:basis] == 'completed')
 
               schedule = schedule.merge(lock_version: schedule[:lock_version] + 1)
+            rescue Legion::Transport::PublishRejected => e
+              raise unless claim && e.result[:status] == :confirm_timeout
+
+              # A consumer may already have received the message. Report only
+              # the stored identifiers and leave the original claim intact.
+              ids = { schedule_id: schedule[:id], occurrence_id: claim.fetch(:occurrence).id, task_id: claim.fetch(:task).id }
+              message = "confirm_timeout delivery=unknown schedule_id=#{ids[:schedule_id]} occurrence_id=#{ids[:occurrence_id]} task_id=#{ids[:task_id]}"
+              handle_exception(e.exception(message), level: :error, operation: :schedule_tasks, **ids)
+              result[:success] = false
+              result[:errors] << ids.merge(error: message)
+              break
             end
           end
 
