@@ -5,221 +5,700 @@ require 'spec_helper'
 RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
   subject(:client) { Legion::Extensions::Scheduler::Client.new }
 
-  let(:db) { SCHEDULER_SPEC_DB }
   let(:now) { Time.utc(2026, 10, 30, 12) }
   let(:function_id) do
-    extension_id = db[:extensions].insert(name: 'example', namespace: 'Legion::Extensions::Example', exchange: 'example')
-    runner_id = db[:runners].insert(extension_id: extension_id, name: 'jobs', namespace: 'Legion::Extensions::Example::Runners::Jobs')
-    db[:functions].insert(runner_id: runner_id, name: 'perform')
+    extension_id = Legion::Data::Model::Extension.insert(name: 'example', namespace: 'Legion::Extensions::Example', exchange: 'example')
+    runner_id = Legion::Data::Model::Runner.insert(extension_id: extension_id, name: 'jobs', namespace: 'Legion::Extensions::Example::Runners::Jobs')
+    Legion::Data::Model::Function.insert(runner_id: runner_id, name: 'perform')
+  end
+  let(:deliveries) { [] }
+  let(:queue) { Legion::Transport::Connection.channel.queue_declare_without_recording_topology('scheduler-spec') }
+
+  before do
+    queue.bind('example', routing_key: 'example.jobs.perform')
+    queue.bind('task', routing_key: 'task.subtask.transform')
+    queue.subscribe(manual_ack: false) { |info, properties, payload| deliveries << [info, properties, Legion::JSON.load(payload)] }
   end
 
   def create_schedule(**values)
-    SCHEDULER_SPEC_DB[:schedules].insert({ name: 'recurring', function_id: function_id, interval: 60, created: now,
+    Legion::Extensions::Scheduler::Data::Model::Schedule.insert({ name: 'recurring', function_id: function_id, interval: 60, created: now,
                                          payload: Legion::JSON.dump({ value: 7 }) }.merge(values))
   end
 
-  def complete_task(task_id:, status: :completed)
-    claim = Legion::Data::TaskExecution.claim_task(task_id: task_id, owner: 'scheduler-spec')
-    Legion::Data::TaskExecution.complete_task(task_id: task_id, token: claim[:token],
-                                              status: client.task_status(name: status), result: { success: status == :completed })
+  it 'publishes an interval once per due slot and logs dispatch without claiming task completion' do
+    schedule_id = create_schedule(overlap_policy: 'allow')
+    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+    expect(client.schedule_tasks(now: now + 59)[:recorded]).to eq(0)
+    expect(client.schedule_tasks(now: now + 60)[:recorded]).to eq(1)
+    expect(deliveries.size).to eq(2)
+    expect(Legion::Data::Model::Task.count).to eq(2)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(schedule_id: schedule_id).map(&:values)).to all(include(success: nil,
+                                                                                                                                 status:  'dispatched'))
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to eq(now + 60)
   end
 
-  it 'records only one logical occurrence, task and dispatch when two schedulers race' do
-    schedule_id = create_schedule
-    start = Queue.new
-    workers = Array.new(2) do
-      Thread.new do
-        start.pop
-        Legion::Extensions::Scheduler::Client.new.schedule_tasks(now: now)
-      end
+  it 'allows one newer coalesced poll after the enabled grace period and keeps the old receipt unresolved' do
+    id = create_schedule
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    original = Legion::Data::Model::Task.first
+    snapshot = original.values.dup
+    expect(client.schedule_tasks(now: now + 900)).to include(recorded: 0)
+
+    Legion::Extensions::Scheduler::Data::Model::Schedule[id].update(overlap_policy: 'allow_one_stale')
+    Legion::Settings.with_overlay(extensions: { scheduler: { stale_queue_after_seconds: 600 } }) do
+      expect(client.schedule_tasks(now: now + 599)).to include(recorded: 0)
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 1)
     end
-    2.times { start << true }
-    results = workers.map(&:value)
-    expect(results).to all(include(success: true))
-    expect(db[:schedule_occurrences].where(schedule_id: schedule_id).count).to eq(1)
-    expect(db[:tasks].count).to eq(1)
-    expect(db[:task_dispatches].count).to eq(1)
-    expect(client.schedule_tasks(now: now)[:recorded]).to eq(0)
+    expect(client.schedule_tasks(now: now + 3600)).to include(recorded: 0)
+    expect(original.refresh.values).to eq(snapshot)
+    slots = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.order(:id).all
+    expect(slots.map(&:scheduled_at)).to eq([now, now + 600])
+    expect(slots.map(&:completed_at)).to eq([nil, nil])
+    expect(deliveries.map { |delivery| delivery.last[:task_id] }).to eq(slots.map(&:task_id))
+    expect(deliveries.last.last).not_to have_key(:overlap_policy)
+    expect(Legion::JSON.load(slots.last.task[:payload])).to include(overlap_policy: 'allow_one_stale')
+    slots.last.task.update(status: 'task.completed')
+    expect(client.schedule_tasks(now: now + 3660)).to include(recorded: 1)
+    expect(slots.first.refresh.completed_at).to be_nil
+    original.update(status: 'task.skipped')
+    expect(client.schedule_tasks(now: now + 3661)).to include(recorded: 0)
+    expect(slots.first.refresh.status).to eq('task.skipped')
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: original.id).order(:id).select_map(:status))
+      .to eq(%w[dispatched task.skipped])
   end
 
-  it 'fails closed on an invalid cron without advancing the cursor or creating an intent' do
+  it 'records the same instant for an offset clock on SQLite without a configured database zone' do
+    previous = Sequel.database_timezone
+    application = Sequel.application_timezone
+    Sequel.database_timezone = nil
+    Sequel.application_timezone = nil
+    create_schedule(overlap_policy: 'allow_one_stale', created: now.getlocal)
+    offset = Time.now.utc_offset == 32_400 ? '-08:00' : '+09:00'
+    expect(client.schedule_tasks(now: now.getlocal(offset))).to include(recorded: 1)
+    slot = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first
+    expect(slot.delivered_at.to_time).to eq(now)
+    expect(client.schedule_tasks(now: (now + 300).getlocal(offset))).to include(recorded: 1)
+  ensure
+    Sequel.database_timezone = previous
+    Sequel.application_timezone = application
+  end
+
+  context 'when a delivery from before stale overlap returns late' do
+    let(:slots) { Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.order(:id) }
+    let(:schedule) { Legion::Extensions::Scheduler::Data::Model::Schedule[slots.first.schedule_id] }
+    let(:original) { slots.first }
+    let(:other) { slots.last }
+
+    before do
+      create_schedule(context: Legion::JSON.dump({ tenant_id: 'example' }))
+      expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+      schedule.update(overlap_policy: 'allow_one_stale')
+      expect(client.schedule_tasks(now: now + 300)).to include(recorded: 1)
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+    end
+
+    it 'reconciles the original skip once and admits only one later slot' do
+      survivor = other.task.values.dup
+      identity = original.values.slice(:id, :task_id, :occurrence_key)
+      original.task.update(status: 'task.skipped')
+
+      expect(client.schedule_tasks(now: now + 600)).to include(success: true, recorded: 1)
+      expect(Legion::Extensions::Scheduler::Client.new.schedule_tasks(now: now + 1200)).to include(success: true, recorded: 0)
+      expect(original.refresh.values).to include(**identity, status: 'task.skipped')
+      expect(other.task.refresh.values).to eq(survivor)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: original.task_id).order(:id).select_map(:status))
+        .to eq(%w[dispatched task.skipped])
+      expect(deliveries.map { |delivery| delivery.last[:task_id] }).to eq(slots.select_map(:task_id))
+    end
+
+    it 'does not accept a terminal status from another tenant or occurrence' do
+      task = original.task
+      packet = Legion::JSON.load(task.payload)
+      task.update(status: 'task.skipped', tenant_id: 'other')
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      task.update(tenant_id: 'example', payload: Legion::JSON.dump(packet.merge(occurrence_id: other.id)))
+      expect(client.schedule_tasks(now: now + 660)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+      expect(deliveries.size).to eq(2)
+    end
+
+    it 'waits when the terminal task acquired different lineage or the slot time no longer matches its key' do
+      original.task.update(status: 'task.skipped', parent_id: other.task_id)
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      original.task.update(parent_id: nil)
+      original.update(scheduled_at: now + 1)
+      expect(client.schedule_tasks(now: now + 660)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+    end
+
+    it 'honors original outcomes after a cadence change without borrowing the old definition for new overlap' do
+      original.task.update(status: 'task.skipped')
+      schedule.update(interval: 90)
+      expect(client.schedule_tasks(now: now + 600)).to include(success: true, recorded: 0)
+      expect(original.refresh.status).to eq('task.skipped')
+      expect(other.refresh.completed_at).to be_nil
+      other.task.update(status: 'task.completed')
+      expect(client.schedule_tasks(now: now + 690)).to include(success: true, recorded: 1)
+      expect(other.refresh.status).to eq('task.completed')
+      expect(deliveries.last.last).to include(definition_version: 2, tenant_id: 'example')
+    end
+
+    it 'does not settle a terminal task using a claim read before its tenant changed' do
+      original.task.update(status: 'task.skipped')
+      allow(client).to receive(:schedule_task_outcome).and_wrap_original do |read, **options|
+        read.call(**options).tap do |result|
+          original.task.update(tenant_id: 'other') if result
+        end
+      end
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(2)
+    end
+
+    it 'does not write a terminal outcome onto an occurrence rebound during reconciliation' do
+      original.task.update(status: 'task.skipped')
+      allow(client).to receive(:schedule_task_outcome).and_wrap_original do |read, **options|
+        read.call(**options).tap do |result|
+          original.update(task_id: other.task_id) if result
+        end
+      end
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(2)
+    end
+
+    it 'keeps a claimed, redirected or mismatched survivor from authorizing another poll' do
+      original.task.update(status: 'task.skipped')
+      task = other.task
+      packet = Legion::JSON.load(task.payload)
+      changes = [{ master_id: original.task_id }, { idempotency_key: 'reserved' },
+                 { payload: Legion::JSON.dump(packet.merge(definition_version: 99)) },
+                 { payload: Legion::JSON.dump(packet.merge(runner_class: 'Other')) }]
+      changes.each do |fields|
+        saved = task.values.slice(*fields.keys)
+        task.update(fields)
+        expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+        task.update(saved)
+      end
+      other.update(occurrence_key: "schedule:999:1:#{now.iso8601(6)}")
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(deliveries.size).to eq(2)
+    end
+
+    it 'rechecks changes to the schedule context before admitting a fresh slot' do
+      original.task.update(status: 'task.skipped')
+      allow(client).to receive(:schedule_claim).and_wrap_original do |claim, **options|
+        schedule.update(context: Legion::JSON.dump({ tenant_id: 'other' }))
+        claim.call(**options)
+      end
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(deliveries.size).to eq(2)
+    end
+  end
+
+  it 'keeps the stale allowance disabled for a running, claimed or changed task' do
+    create_schedule(overlap_policy: 'allow_one_stale')
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    task = Legion::Data::Model::Task.first
+    changes = [{ status: 'task.running' }, { tenant_id: 'other' }, { updated: now }, { function_args: '{}' },
+               { payload: '{}' }, { results: '{}' }, { cancelled_at: now }]
+    changes.each do |fields|
+      original = task.values.slice(*fields.keys)
+      task.update(fields)
+      expect(client.schedule_tasks(now: now + 3600)).to include(success: true, recorded: 0)
+      task.update(original)
+    end
+    expect(deliveries.one?).to be(true)
+  end
+
+  it 'preserves an unconfirmed reservation even when stale overlap is enabled' do
+    create_schedule(overlap_policy: 'allow_one_stale')
+    allow(Legion::Transport::Publisher).to receive(:publish).and_return(status: :confirm_timeout, accepted: false)
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(client.schedule_tasks(now: now + 86_400)).to include(success: true, recorded: 0)
+    expect(Legion::Transport::Publisher).to have_received(:publish).once
+  end
+
+  it 'rechecks a delayed consumer that starts between the stale check and the next slot claim' do
+    create_schedule(overlap_policy: 'allow_one_stale')
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    task = Legion::Data::Model::Task.first
+    allow(client).to receive(:schedule_claim).and_wrap_original do |original, **fields|
+      task.update(status: 'task.running')
+      original.call(**fields)
+    end
+    expect(client.schedule_tasks(now: now + 600)).to include(success: true, recorded: 0)
+    expect(deliveries.size).to eq(1)
+    expect(task.refresh.status).to eq('task.running')
+  end
+
+  it 'requires an explicit direct scheduled interval and a positive stale threshold' do
+    id = create_schedule(overlap_policy: 'allow_one_stale')
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+    Legion::Settings.with_overlay(extensions: { scheduler: { stale_queue_after_seconds: 0 } }) do
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    end
+    [{ interval_basis: 'completed' }, { misfire_policy: 'catch_up' }, { transformation: '$.result' }].each do |fields|
+      original = schedule.values.slice(*fields.keys)
+      schedule.update(fields)
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+      schedule.update(original)
+    end
+    schedule.update(overlap_policy: nil)
+    Legion::Settings.with_overlay(extensions: { scheduler: { overlap_policy: 'allow_one_stale' } }) do
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    end
+    expect(deliveries).to be_empty
+  end
+
+  it 'fails on an invalid cron without advancing the cursor or creating a task' do
     schedule_id = create_schedule(interval: nil, cron: 'not a cron')
     expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
-    expect(db[:schedules][id: schedule_id][:last_run]).to be_nil
-    expect(db[:schedule_occurrences].count).to eq(0)
-    expect(db[:task_dispatches].count).to eq(0)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to be_nil
+    expect(Legion::Data::Model::Task.count).to eq(0)
+    expect(deliveries).to be_empty
   end
 
   it 'rejects conflicting interval and cron definitions' do
     create_schedule(cron: '* * * * *')
     expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
-    expect(db[:tasks].count).to eq(0)
+    expect(Legion::Data::Model::Task.count).to eq(0)
   end
 
   it 'does not repeat the cron boundary when polling at the exact same instant' do
-    create_schedule(interval: nil, cron: '* * * * *', created: now - 60, overlap_policy: 'allow')
+    schedule_id = create_schedule(interval: nil, cron: '* * * * *', created: now - 60)
     expect(client.schedule_tasks(now: now)[:recorded]).to eq(1)
     expect(client.schedule_tasks(now: now)[:recorded]).to eq(0)
-    expect(db[:schedule_occurrences].first[:scheduled_at]).to eq(now)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to eq(now)
+    expect(deliveries.size).to eq(1)
+  end
+
+  it 'waits for a one-shot timestamp and does not dispatch it again' do
+    create_schedule(interval: nil, cron: '2026-10-30 12:01:00 UTC')
+    expect(client.schedule_tasks(now: now)[:recorded]).to eq(0)
+    expect(client.schedule_tasks(now: now + 60)[:recorded]).to eq(1)
+    expect(client.schedule_tasks(now: now + 3600)[:recorded]).to eq(0)
+    expect(deliveries.size).to eq(1)
+  end
+
+  it 'does not repeat a completed legacy one-shot with only a cursor and no occurrence row' do
+    create_schedule(interval: nil, cron: '2026-10-30 12:00:00 UTC', last_run: now)
+    expect(client.schedule_tasks(now: now + 3600)).to include(success: true, recorded: 0)
+    expect(deliveries).to be_empty
+  end
+
+  it 'does not rewind the cursor when a revised one-shot is already overdue' do
+    id = create_schedule(interval: nil, cron: '2026-10-30 12:00:00 UTC')
+    expect(client.schedule_tasks(now: now)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.first.update(status: 'task.completed')
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+    schedule.update(cron: '2026-10-30 11:59:00 UTC')
+    expect(client.schedule_tasks(now: now + 1)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.last.update(status: 'task.completed')
+    expect(client.schedule_tasks(now: now + 2)[:recorded]).to eq(0)
+    expect(schedule.refresh[:last_run]).to eq(now)
+  end
+
+  it 'runs a changed one-shot once per definition while preserving prior occurrences' do
+    id = create_schedule(interval: nil, cron: '2026-10-30 12:00:00 UTC')
+    expect(client.schedule_tasks(now: now)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.first.update(status: 'task.completed')
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+    change = { cron: '2026-10-30 12:01:00 UTC' }
+    schedule.update(change)
+    expect(schedule[:definition_version]).to eq(2)
+    expect(client.schedule_tasks(now: now + 59)[:recorded]).to eq(0)
+    expect(client.schedule_tasks(now: now + 60)[:recorded]).to eq(1)
+    Legion::Data::Model::Task.last.update(status: 'task.completed')
+    schedule.refresh.update(change)
+    expect(schedule[:definition_version]).to eq(2)
+    expect(client.schedule_tasks(now: now + 61)[:recorded]).to eq(0)
+    expect(deliveries.map { |_, _, payload| payload[:definition_version] }).to eq([1, 2])
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.count).to eq(2)
+  end
+
+  it 'replaces a single cadence field for API and MCP partial updates' do
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[create_schedule]
+    schedule.update(cron: '*/5 * * * *')
+    expect(schedule.refresh.values).to include(interval: nil, cron: '*/5 * * * *', definition_version: 2)
+    schedule.update(interval: 120)
+    expect(schedule.refresh.values).to include(interval: 120, cron: nil, definition_version: 3)
+    schedule.update(active: false)
+    expect(schedule.refresh[:definition_version]).to eq(3)
+  end
+
+  it 'keeps explicit version numbers and reports conflicting definitions' do
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[create_schedule]
+    schedule.update(interval: 120, cron: '*/5 * * * *', definition_version: 8)
+    expect(schedule.refresh[:definition_version]).to eq(8)
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(deliveries).to be_empty
+  end
+
+  it 'does not dispatch an inactive schedule' do
+    create_schedule(active: false)
+    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 0)
+    expect(Legion::Data::Model::Task.count).to eq(0)
   end
 
   [nil, '{"value": <%= value %>}'].each do |transformation|
-    it "keeps stored business input separate from authoritative target for #{transformation ? 'transform' : 'direct'} dispatch" do
-      payload = { function_id: 999, function: 'hijack', runner_class: 'Bad', task_id: 999, principal_id: 'admin', value: 7 }
+    it "keeps business input separate from authoritative target for #{transformation ? 'transform' : 'direct'} dispatch" do
+      payload = { function_id: 999, function: 'hijack', runner_class: 'Bad', task_id: 999, principal_id: 'admin', tenant_id: 'ignored', value: 7 }
       context = { function_id: 999, function: 'hijack', runner_class: 'Bad', task_id: 999,
-                  principal_id: 'service-id', principal_type: 'service', tenant_id: 'tenant', correlation_id: 'trace',
+                  principal_id: 'service-id', principal_type: 'service', tenant_id: 'example', correlation_id: 'trace',
                   engine: 'erb', schema: { type: 'object' }, engine_options: { strict: true }, depth: 2 }
       create_schedule(payload: Legion::JSON.dump(payload), context: Legion::JSON.dump(context), transformation: transformation)
       expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
-      options = Legion::JSON.load(db[:task_dispatches].first[:options])
+      info, properties, options = deliveries.fetch(0)
       expect(options).to include(function_id: function_id, function: 'perform', args: payload, principal_id: 'service-id',
-                                 runner_class: 'Legion::Extensions::Example::Runners::Jobs', tenant_id: 'tenant', correlation_id: 'trace',
+                                 runner_class: 'Legion::Extensions::Example::Runners::Jobs', correlation_id: 'trace',
                                  engine: 'erb', schema: { type: 'object' }, engine_options: { strict: true }, depth: 2)
-      expect(options[:task_id]).to eq(db[:tasks].first[:id])
-      expect(options[:occurrence_id]).to eq(db[:schedule_occurrences].first[:id])
+      expect(options[:task_id]).to eq(Legion::Data::Model::Task.first[:id])
+      expect(properties.headers[:task_id]).to eq(options[:task_id])
+      expect(options[:tenant_id]).to eq('example')
+      expect(Legion::Data::Model::Task.first[:tenant_id]).to eq(options[:tenant_id])
+      expect(info.routing_key).to eq(transformation ? 'task.subtask.transform' : 'example.jobs.perform')
+      expect(Legion::Data::Model::Task.first[:status]).to eq(transformation ? 'transformer.queued' : 'task.queued')
+      expect(Legion::JSON.load(Legion::Data::Model::Task.first[:function_args])).to eq(payload)
     end
   end
 
-  it 'records canonical dispatch and occurrence identities despite obsolete local overrides' do
-    create_schedule(transformation: '{"value": 7}', context: Legion::JSON.dump({ correlation_id: 'trace' }))
-    Legion::Settings.with_overlay(task_execution: { statuses: { transformer_queued: 'local.queued' },
-                                                  routes: { transform: 'local.transform' }, message_types: { transform: 'local.transform' },
-                                                  protocol: { metadata_fields: [:untrusted] } },
-                                  extensions:     { scheduler: { occurrence_statuses: { recorded: 'local.recorded' } } }) do
-      expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
-    end
-    expect(db[:tasks].first[:status]).to eq('transformer.queued')
-    expect(db[:schedule_occurrences].first[:status]).to eq('schedule.recorded')
-    dispatch = db[:task_dispatches].first
-    expect(dispatch[:message_type]).to eq('transform')
-    expect(Legion::JSON.load(dispatch[:options])).to include(routing_key: 'task.subtask.transform', correlation_id: 'trace')
-  end
-
-  it 'rolls back occurrence, task and cursor if durable intent recording fails' do
+  it 'reports rejected publication without a dispatch log or advancing the schedule' do
     schedule_id = create_schedule
-    allow(Legion::Data::TaskExecution).to receive(:enqueue_dispatch).and_raise(Sequel::DatabaseError, 'storage unavailable')
-    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
-    expect(db[:schedules][id: schedule_id][:last_run]).to be_nil
-    expect(db[:schedule_occurrences].count).to eq(0)
-    expect(db[:tasks].count).to eq(0)
+    queue.unbind('example', routing_key: 'example.jobs.perform')
+    result = client.schedule_tasks(now: now)
+    expect(result).to include(success: false, recorded: 0)
+    expect(result[:errors]).to contain_exactly(include(schedule_id: schedule_id))
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to be_nil
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(0)
+    expect(Legion::Data::Model::Task.count).to eq(1)
+    expect(deliveries).to be_empty
   end
 
-  it 'keeps rejected dispatch pending and recoverable without recording delivery or completion' do
-    create_schedule
-    client.schedule_tasks(now: now)
-    relay = Object.new.extend(Legion::Extensions::Tasker::Runners::Outbox)
-    Legion::Settings.with_overlay(transport: { messages: { encrypt: false } }) do
-      expect(relay.dispatch_pending(owner: 'publisher')).to include(success: false, released: 1, delivered: 0)
-    end
-    expect(client.schedule_tasks(now: now + 120)[:recorded]).to eq(0)
-    expect(db[:schedule_occurrences].first).to include(delivered_at: nil, completed_at: nil)
-    expect(db[:schedule_logs].first[:success]).to be_nil
-    channel = Legion::Transport::Connection.channel
-    queue = channel.queue_declare_without_recording_topology('scheduler-spec')
-    queue.bind('example', routing_key: 'example.jobs.perform')
-    Legion::Settings.with_overlay(transport: { messages: { encrypt: false } }) do
-      expect(relay.dispatch_pending(owner: 'recovery')).to include(success: true, delivered: 1, released: 0)
-    end
-    client.schedule_tasks(now: now)
-    expect(db[:schedule_occurrences].first[:delivered_at]).not_to be_nil
-    expect(db[:tasks].count).to eq(1)
+  it 'continues processing valid schedules after another definition fails' do
+    create_schedule(interval: nil, cron: 'not a cron')
+    create_schedule(name: 'valid')
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 1)
+    expect(deliveries.size).to eq(1)
   end
 
-  it 'tracks accepted publication separately from actual task completion' do
-    create_schedule
-    client.schedule_tasks(now: now)
-    dispatch = Legion::Data::TaskExecution.claim_dispatches(owner: 'publisher').first
-    Legion::Data::TaskExecution.ack_dispatch(dispatch_id: dispatch[:id], token: dispatch[:token])
-    Legion::Settings.with_overlay(extensions: { scheduler: { occurrence_statuses: { delivered: 'local.delivered' } } }) do
-      client.schedule_tasks(now: now)
-    end
-    expect(db[:schedule_occurrences].first[:status]).to eq('schedule.delivered')
-    expect(db[:schedule_occurrences].first[:delivered_at]).not_to be_nil
-    expect(db[:schedule_occurrences].first[:completed_at]).to be_nil
-    expect(db[:schedule_logs].where(success: true).count).to eq(0)
-  end
-
-  it 'recognizes persisted completion despite different local lifecycle settings' do
-    create_schedule(interval_basis: 'completed')
-    client.schedule_tasks(now: now)
-    expect(client.schedule_tasks(now: now + 600)[:recorded]).to eq(0)
-    task_id = db[:tasks].first[:id]
-    complete_task(task_id: task_id)
-    finished_at = db[:tasks][id: task_id][:completed_at]
-    Legion::Settings.with_overlay(task_execution: { statuses: { completed: 'local.completed' }, terminal_statuses: [] }) do
-      expect(client.schedule_tasks(now: finished_at + 59)[:recorded]).to eq(0)
-      expect(client.schedule_tasks(now: finished_at + 60)[:recorded]).to eq(1)
-    end
-    expect(db[:schedule_occurrences].order(:id).first[:completed_at]).to eq(finished_at)
-  end
-
-  it 'waits for every multiplied child before completing a scheduled occurrence' do
-    create_schedule(interval_basis: 'completed')
-    client.schedule_tasks(now: now)
-    parent = db[:tasks].first
-    child = Legion::Data::TaskExecution.create_task(values: { parent_id: parent[:id], function_id: function_id }, idempotency_key: 'fanout-child')[:task]
-    complete_task(task_id: parent[:id], status: :multiplied)
-    expect(client.schedule_tasks(now: Time.now + 600)[:recorded]).to eq(0)
-    complete_task(task_id: child[:id])
-    finished_at = db[:tasks][id: child[:id]][:completed_at]
-    expect(client.schedule_tasks(now: finished_at + 60)[:recorded]).to eq(1)
-  end
-
-  it 'bounds ancestry traversal with current scheduler-local policy without changing persisted outcomes' do
-    create_schedule(interval_basis: 'completed')
-    client.schedule_tasks(now: now)
-    parent = db[:tasks].first
-    child = Legion::Data::TaskExecution.create_task(values: { parent_id: parent[:id] }, idempotency_key: 'child')[:task]
-    grandchild = Legion::Data::TaskExecution.create_task(values: { parent_id: child[:id] }, idempotency_key: 'grandchild')[:task]
-    complete_task(task_id: parent[:id], status: :multiplied)
-    complete_task(task_id: child[:id], status: :multiplied)
-    complete_task(task_id: grandchild[:id])
-    finished_at = db[:tasks][id: grandchild[:id]][:completed_at]
-
-    Legion::Settings.with_overlay(extensions: { scheduler: { execution: { max_depth: 1 } } }) do
-      expect(client.schedule_tasks(now: finished_at + 60)).to include(success: false, recorded: 0)
-    end
-    expect(db[:schedule_occurrences].first[:completed_at]).to be_nil
-    expect(db[:tasks][id: grandchild[:id]][:status]).to eq('task.completed')
-    Legion::Settings.with_overlay(extensions: { scheduler: { execution: { max_depth: 2 } } }) do
-      expect(client.schedule_tasks(now: finished_at + 60)).to include(success: true, recorded: 1)
-    end
-  end
-
-  it 'does not repeat ambiguous unknown external effects' do
-    create_schedule(interval_basis: 'completed')
-    client.schedule_tasks(now: now)
-    complete_task(task_id: db[:tasks].first[:id], status: :unknown)
-    expect(client.schedule_tasks(now: Time.now + 600)[:recorded]).to eq(0)
-    expect(db[:schedule_occurrences].first[:completed_at]).to be_nil
-    expect(db[:schedule_occurrences].first[:status]).to eq(client.task_status(name: :unknown))
-  end
-
-  it 'coalesces missed scheduled intervals to the latest slot' do
-    create_schedule(created: now - 600, overlap_policy: 'allow')
+  it 'coalesces missed intervals to the latest slot' do
+    schedule_id = create_schedule(created: now - 600)
     expect(client.schedule_tasks(now: now)[:recorded]).to eq(1)
-    expect(db[:schedule_occurrences].first[:scheduled_at]).to eq(now)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to eq(now)
   end
 
   it 'bounds catch-up and preserves remaining slots for later polls' do
-    create_schedule(created: now - 180, overlap_policy: 'allow', misfire_policy: 'catch_up')
+    schedule_id = create_schedule(created: now - 180, misfire_policy: 'catch_up', overlap_policy: 'allow')
     Legion::Settings.with_overlay(extensions: { scheduler: { max_catch_up: 2 } }) do
       expect(client.schedule_tasks(now: now)[:recorded]).to eq(2)
+      expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to eq(now - 120)
       expect(client.schedule_tasks(now: now)[:recorded]).to eq(2)
     end
-    expect(db[:schedule_occurrences].order(:scheduled_at).select_map(:scheduled_at)).to eq([now - 180, now - 120, now - 60, now])
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to eq(now)
+    expect(deliveries.size).to eq(4)
   end
 
-  it 'records an old skipped cron occurrence without creating a task' do
-    create_schedule(interval: nil, cron: '0 * * * *', created: now - 7200, misfire_policy: 'skip')
+  it 'advances an old skipped cron slot without creating a task' do
+    schedule_id = create_schedule(interval: nil, cron: '0 * * * *', created: now - 7200, misfire_policy: 'skip')
     expect(client.schedule_tasks(now: now + 120)).to include(recorded: 0, skipped: 1)
-    expect(db[:tasks].count).to eq(0)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to eq(now)
+    expect(Legion::Data::Model::Task.count).to eq(0)
     expect(client.schedule_tasks(now: now + 121)).to include(recorded: 0, skipped: 0)
   end
 
-  it 'rejects unsupported policies instead of falling through to dispatch' do
-    create_schedule(overlap_policy: 'replace')
+  it 'rejects unsupported misfire policies instead of falling through to dispatch' do
+    create_schedule(misfire_policy: 'replace')
     expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
-    expect(db[:tasks].count).to eq(0)
+    expect(Legion::Data::Model::Task.count).to eq(0)
+  end
+
+  it 'accepts the API and MCP insert shape, including epoch and no explicit name' do
+    id = Legion::Extensions::Scheduler::Data::Model::Schedule.insert(
+      function_id: function_id, last_run: Time.at(0), cron: '2026-10-30 12:01:00 UTC', active: true, payload: '{}'
+    )
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id][:name]).to eq("Function #{function_id}")
+    expect(client.schedule_tasks(now: now)).to include(recorded: 0)
+    expect(client.schedule_tasks(now: now + 60)).to include(recorded: 1)
+    expect(client.schedule_tasks(now: now + 120)).to include(recorded: 0)
+    expect(deliveries.size).to eq(1)
+  end
+
+  it 'starts catch-up at creation instead of replaying decades from the epoch' do
+    create_schedule(last_run: Time.at(0), misfire_policy: 'catch_up', overlap_policy: 'allow')
+    expect(client.schedule_tasks(now: now + 60)).to include(recorded: 2)
+    expect(deliveries.size).to eq(2)
+  end
+
+  it 'accepts wrapped 0.3 schedule payloads without nesting args or overriding the target' do
+    create_schedule(payload: Legion::JSON.dump({ args: { query: 'sample' }, debug: true, runner_class: 'Other' }))
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    expect(deliveries.first.last).to include(args: { query: 'sample' }, debug: true, runner_class: 'Legion::Extensions::Example::Runners::Jobs')
+  end
+
+  it 'honors the runner routing prefix stored by framework registration' do
+    runner = Legion::Data::Model::Function[function_id].runner
+    runner.update(routing_key: 'lex.example.runners.jobs')
+    runner.extension.update(exchange: 'lex.example')
+    queue.bind('lex.example', routing_key: 'lex.example.runners.jobs.#')
+    create_schedule
+    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+    expect(deliveries.size).to eq(1)
+    expect(deliveries.first.first.routing_key).to eq('lex.example.runners.jobs.perform')
+    expect(deliveries.first.last).to include(runner_routing_key: 'lex.example.runners.jobs.perform')
+  end
+
+  it 'uses a custom legacy exchange and queue when the runner has no registered prefix' do
+    runner = Legion::Data::Model::Function[function_id].runner
+    runner.update(queue: 'other')
+    runner.extension.update(exchange: 'custom')
+    queue.bind('custom', routing_key: 'custom.other.perform')
+    create_schedule
+    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+    expect(deliveries.first.first.routing_key).to eq('custom.other.perform')
+  end
+
+  it 'rejects disabled and local-only targets before creating tasks or advancing a schedule' do
+    create_schedule
+    function = Legion::Data::Model::Function[function_id]
+    function.update(remote_invocable: false)
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    function.update(remote_invocable: true)
+    function.runner.update(active: false)
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.count).to eq(0)
+    expect(Legion::Data::Model::Task.count).to eq(0)
+    expect(deliveries).to be_empty
+  end
+
+  it 'records one occurrence and one publication when two schedulers race' do
+    create_schedule
+    gate = Queue.new
+    pollers = Array.new(2) do
+      Thread.new do
+        gate.pop
+        Legion::Extensions::Scheduler::Client.new.schedule_tasks(now: now)
+      end
+    end
+    2.times { gate << true }
+    results = pollers.map(&:value)
+    expect(results).to all(include(success: true))
+    expect(results.sum { |result| result[:recorded] }).to eq(1)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.count).to eq(1)
+    expect(Legion::Data::Model::Task.count).to eq(1)
+    expect(deliveries.size).to eq(1)
+  end
+
+  it 'publishes a previously unroutable slot when its destination becomes available' do
+    create_schedule
+    queue.unbind('example', routing_key: 'example.jobs.perform')
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(Legion::Data::Model::Task.first[:status]).to eq('task.failed')
+    queue.bind('example', routing_key: 'example.jobs.perform')
+    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+    expect(deliveries.size).to eq(1)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first[:delivered_at]).to eq(now)
+  end
+
+  it 'keeps a slot reserved when the broker confirmation is lost' do
+    create_schedule
+    allow(Legion::Transport::Publisher).to receive(:publish).and_return(status: :confirm_timeout, accepted: false)
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(client.schedule_tasks(now: now + 60)).to include(recorded: 0)
+    expect(Legion::Transport::Publisher).to have_received(:publish).once
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first[:delivered_at]).to be_nil
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(0)
+  end
+
+  it 'identifies a confirmation timeout and advances only after the delivered poll reports a skip' do
+    scope = Legion::JSON.dump({ tenant_id: 'example', correlation_id: 'private-reference' })
+    id = create_schedule(interval: 120, overlap_policy: 'allow_one_stale', context: scope)
+    logs = Legion::Extensions::Scheduler::Data::Model::ScheduleLog
+    slots = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence
+    allow(client).to receive(:handle_exception).and_call_original
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **options|
+      receipt = publish.call(**options)
+      next receipt unless deliveries.one?
+
+      receipt.merge(status: :confirm_timeout, accepted: false, error: 'private-detail')
+    end
+
+    result = client.schedule_tasks(now: now + 28)
+    packet = deliveries.first.last
+    slot = slots.first
+    ids = { schedule_id: id, occurrence_id: slot.id, task_id: slot.task_id }
+    message = "confirm_timeout delivery=unknown schedule_id=#{id} occurrence_id=#{slot.id} task_id=#{slot.task_id}"
+    expect(packet).to include(**ids, tenant_id: 'example')
+    expect(result).to include(success: false, recorded: 0, errors: [ids.merge(error: message)])
+    expect(client).to have_received(:handle_exception).with(have_attributes(message: message), level: :error, operation: :schedule_tasks, **ids).once
+    expect(slot.values).to include(status: 'schedule.recorded', delivered_at: nil, completed_at: nil)
+    expect(logs.count).to eq(0)
+    expect(client.schedule_tasks(now: now + 32)).to include(recorded: 0)
+
+    Legion::Data::Model::Task[packet.fetch(:task_id)].update(status: 'task.skipped')
+    reader = Legion::Extensions::Scheduler::Client.new
+    expect(reader.schedule_tasks(now: now + 47)).to include(success: true, recorded: 0)
+    expect(slot.refresh.values).to include(status: 'task.skipped', completed_at: now + 47, delivered_at: nil)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id].last_run).to eq(now)
+    expect(reader.schedule_tasks(now: now + 119)).to include(recorded: 0)
+    expect(reader.schedule_tasks(now: now + 121)).to include(recorded: 1)
+    expect(reader.schedule_tasks(now: now + 122)).to include(recorded: 0)
+    expect(logs.where(task_id: slot.task_id).select_map(:status)).to eq(['task.skipped'])
+    expect(slots.order(:id).select_map(:scheduled_at)).to eq([now, now + 120])
+    expect(deliveries.map { |delivery| delivery.last[:task_id] }).to eq(slots.order(:id).select_map(:task_id))
+  end
+
+  it 'stops catch-up on the timed-out occurrence and still publishes the next independent schedule' do
+    stalled = create_schedule(created: now - 180, overlap_policy: 'allow', misfire_policy: 'catch_up')
+    other = create_schedule(name: 'other')
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **options|
+      receipt = publish.call(**options)
+      next receipt unless deliveries.last.last[:schedule_id] == stalled
+
+      receipt.merge(status: :confirm_timeout, accepted: false)
+    end
+    result = client.schedule_tasks(now: now)
+    expect(result).to include(success: false, recorded: 1)
+    expect(result[:errors]).to contain_exactly(include(schedule_id: stalled))
+    expect(deliveries.map { |delivery| delivery.last[:schedule_id] }).to contain_exactly(stalled, other)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.select_map(:schedule_id)).to eq([other])
+    expect(client.schedule_tasks(now: now + 30)).to include(recorded: 0)
+    expect(deliveries.size).to eq(2)
+  end
+
+  it 'resumes after a completed task outlives its delivery bookkeeping' do
+    id = create_schedule
+    logs = Legion::Extensions::Scheduler::Data::Model::ScheduleLog
+    allow(logs).to receive(:create).and_raise(Sequel::DatabaseError, 'interrupted publisher')
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(deliveries.size).to eq(1)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id][:last_run]).to be_nil
+    allow(logs).to receive(:create).and_call_original
+    Legion::Data::Model::Task.first.update(status: 'task.completed')
+
+    restarted = Legion::Extensions::Scheduler::Client.new
+    expect(restarted.schedule_tasks(now: now + 1)).to include(success: true, recorded: 0)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id][:last_run]).to eq(now)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first.values)
+      .to include(status: 'task.completed', completed_at: now + 1, delivered_at: nil)
+    expect(logs.select_map(:status)).to eq(['task.completed'])
+    expect(restarted.schedule_tasks(now: now + 60)).to include(success: true, recorded: 1)
+    expect(deliveries.size).to eq(2)
+  end
+
+  it 'keeps the outcome and newer cursor when confirmation arrives after a concurrent poll' do
+    id = create_schedule
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **options|
+      publish.call(**options).tap do
+        next unless deliveries.one?
+
+        Legion::Data::Model::Task.first.update(status: 'task.completed')
+        expect(client.schedule_tasks(now: now + 60)).to include(success: true, recorded: 1)
+      end
+    end
+    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+    first = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.order(:id).first
+    expect(first.values).to include(status: 'task.completed', completed_at: now + 60, delivered_at: now)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id][:last_run]).to eq(now + 60)
+    expect(deliveries.size).to eq(2)
+  end
+
+  it 'waits for the current task by default and records its outcome separately' do
+    create_schedule
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    expect(client.schedule_tasks(now: now + 60)).to include(recorded: 0)
+    task = Legion::Data::Model::Task.first
+    task.update(status: 'task.completed')
+    expect(client.schedule_tasks(now: now + 61)).to include(recorded: 1)
+    logs = Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: task.id).order(:id)
+    expect(logs.select_map(%i[status success])).to eq([['dispatched', nil], ['task.completed', true]])
+  end
+
+  it 'anchors completed intervals to the final child task after a transformation' do
+    create_schedule(interval_basis: 'completed')
+    client.schedule_tasks(now: now)
+    parent = Legion::Data::Model::Task.first
+    parent.update(status: 'task.multiplied', updated: now + 1)
+    child = Legion::Data::Model::Task.create(status: 'task.running', parent_id: parent.id)
+    expect(client.schedule_tasks(now: now + 60)).to include(recorded: 0)
+    child.update(status: 'task.completed', updated: now + 70)
+    expect(client.schedule_tasks(now: now + 129)).to include(recorded: 0)
+    expect(client.schedule_tasks(now: now + 130)).to include(recorded: 1)
+  end
+
+  %w[task.skipped task.cancelled task.failed].each do |status|
+    it "preserves #{status} and starts the next interval after that terminal outcome" do
+      create_schedule(interval_basis: 'completed')
+      client.schedule_tasks(now: now)
+      task = Legion::Data::Model::Task.first
+      task.update(status: status, updated: now + 2)
+      expect(client.schedule_tasks(now: now + 61)).to include(recorded: 0)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first.values)
+        .to include(status: status, completed_at: now + 2)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: task.id).order(:id).select_map(:status))
+        .to eq(['dispatched', status])
+      expect(client.schedule_tasks(now: now + 62)).to include(recorded: 1)
+    end
+  end
+
+  {
+    %w[task.completed task.skipped]                => 'task.skipped',
+    %w[skipped cancelled]                          => 'task.cancelled',
+    %w[task.skipped task.cancelled task.exception] => 'task.failed'
+  }.each do |statuses, expected|
+    it "reports #{expected} for a multiplied task with #{statuses.join(', ')}" do
+      create_schedule(interval_basis: 'completed')
+      client.schedule_tasks(now: now)
+      parent = Legion::Data::Model::Task.first
+      parent.update(status: 'task.multiplied', updated: now)
+      statuses.each do |status|
+        Legion::Data::Model::Task.create(parent_id: parent.id, status: status, updated: now + 3)
+      end
+      expect(client.schedule_tasks(now: now + 4)).to include(recorded: 0)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first.values)
+        .to include(status: expected, completed_at: now + 3)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: parent.id).order(:id).select_map(:status))
+        .to eq(['dispatched', expected])
+      expect(client.schedule_tasks(now: now + 63)).to include(recorded: 1)
+    end
+  end
+
+  it 'keeps unknown execution outcomes unresolved without logging them repeatedly' do
+    create_schedule(interval_basis: 'completed')
+    client.schedule_tasks(now: now)
+    Legion::Data::Model::Task.first.update(status: 'task.unknown')
+    expect(client.schedule_tasks(now: now + 60)).to include(recorded: 0)
+    expect(client.schedule_tasks(now: now + 90)).to include(recorded: 0)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(status: 'task.unknown').count).to eq(1)
+  end
+
+  it 'lets programming errors propagate' do
+    create_schedule
+    allow(Legion::Data::Model::Task).to receive(:create).and_raise(NoMethodError, 'missing API')
+    expect { client.schedule_tasks(now: now) }.to raise_error(NoMethodError, /missing API/)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.count).to eq(0)
+  end
+
+  it 'rolls back the claimed slot when the task cannot be saved' do
+    id = create_schedule
+    allow(Legion::Data::Model::Task).to receive(:create).and_raise(Sequel::DatabaseError, 'write failed')
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id].values).to include(last_run: nil, lock_version: 0)
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.count).to eq(0)
+    expect(deliveries).to be_empty
+  end
+
+  it 'bounds fanout reconciliation using live settings without changing descendant outcomes' do
+    create_schedule(interval_basis: 'completed')
+    client.schedule_tasks(now: now)
+    task = Legion::Data::Model::Task.first
+    task.update(status: 'task.multiplied', updated: now)
+    child = Legion::Data::Model::Task.create(parent_id: task.id, status: 'task.multiplied', updated: now)
+    leaf = Legion::Data::Model::Task.create(parent_id: child.id, status: 'task.completed', updated: now)
+    Legion::Settings.with_overlay(extensions: { scheduler: { execution: { max_depth: 1 } } }) do
+      expect(client.schedule_tasks(now: now + 60)).to include(success: false, recorded: 0)
+    end
+    expect(leaf.refresh[:status]).to eq('task.completed')
+    expect(client.schedule_tasks(now: now + 60)).to include(success: true, recorded: 1)
   end
 end

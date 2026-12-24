@@ -23,6 +23,24 @@ RSpec.describe 'Scheduler operating mode policy' do
     expect(runner.cache_get('scheduler_operating_mode')).to eq('idle')
   end
 
+  it 'accepts legacy string keywords while preserving explicit force and mode policy' do
+    runner.cache_set('scheduler_critical_task_count', 1)
+    expect(runner.transition('mode' => 'idle', 'force' => false)).to include(success: false, reason: :critical_tasks_running)
+    expect(runner.transition('mode' => 'idle', 'force' => true, force: false)).to include(success: false, reason: :critical_tasks_running)
+    expect(runner.transition('mode' => 'idle', 'force' => true)).to include(success: true, changed: true, mode: 'idle')
+    expect(emergency_promotion.promote('event_type' => 'extinction')).to include(success: true, changed: true, mode: 'active')
+    expect { runner.transition('mode' => 'unknown') }.to raise_error(ArgumentError, /unsupported scheduler mode/)
+  end
+
+  it 'ignores missing event or mode inputs before consulting the cache' do
+    expect(runner).not_to receive(:cache_get)
+    expect(emergency_promotion).not_to receive(:cache_get)
+    expect(runner.transition).to be_nil
+    expect(emergency_promotion.promote).to be_nil
+    expect(runner.transition(force: true)).to be_nil
+    expect(emergency_promotion.promote('event_type' => nil)).to be_nil
+  end
+
   it 'uses configured hour and emergency policies rather than hardcoded active mode' do
     Legion::Settings.with_overlay(extensions: { scheduler: { mode_schedule: { active: [3] }, default_mode: 'maintenance',
                                                            emergency_mode: 'idle', emergency_patterns: ['priority'] } }) do

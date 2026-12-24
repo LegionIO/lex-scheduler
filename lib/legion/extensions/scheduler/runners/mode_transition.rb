@@ -10,7 +10,11 @@ module Legion
           extend self # rubocop:disable Style/ModuleFunction -- Included helpers must also be callable on the runner module.
           include Legion::Extensions::Scheduler::Helpers::Mode
 
-          def transition(mode:, force: false, **)
+          def transition(mode: nil, force: nil, **opts)
+            mode ||= opts['mode']
+            return unless mode
+
+            force = opts['force'] if force.nil?
             target = mode.to_s
             raise ArgumentError, "unsupported scheduler mode #{target.inspect}" unless settings[:modes].include?(target)
 

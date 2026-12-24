@@ -10,7 +10,10 @@ module Legion
           extend self # rubocop:disable Style/ModuleFunction -- Included helpers must also be callable on the runner module.
           include Legion::Extensions::Scheduler::Helpers::Mode
 
-          def promote(event_type:, **)
+          def promote(event_type: nil, **opts)
+            event_type ||= opts['event_type']
+            return unless event_type
+
             current = scheduler_current_mode
             target = settings[:emergency_mode]
             matches = settings[:emergency_patterns].any? { |pattern| event_type.to_s.include?(pattern) }

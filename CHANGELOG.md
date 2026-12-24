@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.4.5] - 2026-12-24
+
+### Fixed
+- Identify a timed-out publisher confirmation by schedule, occurrence and task in the error log and poll result. Keep delivery unknown until the original task reports an outcome, including a skip.
+
+## [0.4.4] - 2026-12-24
+
+### Fixed
+- Reconcile late poll outcomes against the original task, tenant and occurrence. A changed task link cannot apply another task's outcome.
+- Recheck the saved route, schedule definition and execution scope before allowing one stale queued poll to overlap. Preserve older unmarked deliveries and keep both outstanding polls blocked until a genuine outcome arrives.
+
+## [0.4.3] - 2026-12-24
+
+### Added
+- Let an explicitly opted-in, coalescing poller advance to a fresh interval after one confirmed, untouched queued delivery stalls. Preserve the original task and occurrence. Running work, missing broker confirmation and a second unresolved delivery still block overlap.
+
+### Fixed
+- Preserve the elapsed time of a queue receipt when an explicit clock has an offset and SQLite stores local timestamps without a time zone.
+
+## [0.4.2] - 2026-12-24
+
+### Fixed
+- Preserve the scheduled tenant on the stored task so Tasker can verify the same scope on a completion. This applies to direct and transformed jobs.
+
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- Dispatch scheduled tasks through released Data models and Transport messages. Tasker’s unreleased execution outbox is no longer required.
+- Restore the `scheduler.schedule` queue declaration, its single active consumer and 5,000 ms message lifetime. Bind both the legacy refresh route and the generated runner routes.
+- Restore `push_refresh`, `refresh`, unkeyed `send_task`, wrapped schedule arguments and top-level submission keywords. Explicit idempotency keys still deduplicate direct submissions.
+- Accept both string and symbol keywords for mode transitions and emergency promotions. Missing modes and event types retain the 0.3 no-op behavior.
+- Keep skipped and cancelled children distinct from failures in schedule outcomes. A real failure still takes precedence over both.
+- Honor registered runner routing keys. Reject disabled and local-only targets before recording or publishing work.
+- Accept the existing API and MCP insert shape with no name and a Unix epoch cursor. An absolute timestamp runs once, and catch-up starts at creation.
+- Handle interval-to-cron edits and revised one-shot timestamps from API and MCP clients. A cadence change advances the definition version without clearing previous occurrences.
+- Preserve migration 007 and existing schedules, occurrence records and logs. Migration 008 completes the schema only on databases with the development variant of 007.
+- Resume scheduling after an interrupted publisher when the persisted task proves completion. A late confirmation preserves the outcome and cannot rewind the cursor.
+
+### Changed
+- Require a connected Transport for publication. Keep task creation and occurrence reservation together, publish after commit, and advance the cursor on confirmed dispatch or an explicit skip.
+- Release rejected slots for a later poll. Hold ambiguous confirmations for reconciliation to avoid duplicate delivery.
+- Keep overlap, completion and bounded catch-up policies. Reconcile terminal status through the Task model, including transformed children.
+- Test against published dependencies in CI. Standalone client loading no longer opens a task model before database setup.
+
 ## [0.4.0] - 2026-10-30
 
 ### Added
