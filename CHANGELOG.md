@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.4] - 2026-12-24
+
+### Fixed
+- Reconcile late poll outcomes against the original task, tenant and occurrence. A changed task link cannot apply another task's outcome.
+- Recheck the saved route, schedule definition and execution scope before allowing one stale queued poll to overlap. Preserve older unmarked deliveries and keep both outstanding polls blocked until a genuine outcome arrives.
+
 ## [0.4.3] - 2026-12-24
 
 ### Added

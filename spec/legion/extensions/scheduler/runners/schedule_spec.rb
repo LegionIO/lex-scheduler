@@ -83,6 +83,119 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     Sequel.application_timezone = application
   end
 
+  context 'when a delivery from before stale overlap returns late' do
+    let(:slots) { Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.order(:id) }
+    let(:schedule) { Legion::Extensions::Scheduler::Data::Model::Schedule[slots.first.schedule_id] }
+    let(:original) { slots.first }
+    let(:other) { slots.last }
+
+    before do
+      create_schedule(context: Legion::JSON.dump({ tenant_id: 'example' }))
+      expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+      schedule.update(overlap_policy: 'allow_one_stale')
+      expect(client.schedule_tasks(now: now + 300)).to include(recorded: 1)
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+    end
+
+    it 'reconciles the original skip once and admits only one later slot' do
+      survivor = other.task.values.dup
+      identity = original.values.slice(:id, :task_id, :occurrence_key)
+      original.task.update(status: 'task.skipped')
+
+      expect(client.schedule_tasks(now: now + 600)).to include(success: true, recorded: 1)
+      expect(Legion::Extensions::Scheduler::Client.new.schedule_tasks(now: now + 1200)).to include(success: true, recorded: 0)
+      expect(original.refresh.values).to include(**identity, status: 'task.skipped')
+      expect(other.task.refresh.values).to eq(survivor)
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: original.task_id).order(:id).select_map(:status))
+        .to eq(%w[dispatched task.skipped])
+      expect(deliveries.map { |delivery| delivery.last[:task_id] }).to eq(slots.select_map(:task_id))
+    end
+
+    it 'does not accept a terminal status from another tenant or occurrence' do
+      task = original.task
+      packet = Legion::JSON.load(task.payload)
+      task.update(status: 'task.skipped', tenant_id: 'other')
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      task.update(tenant_id: 'example', payload: Legion::JSON.dump(packet.merge(occurrence_id: other.id)))
+      expect(client.schedule_tasks(now: now + 660)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+      expect(deliveries.size).to eq(2)
+    end
+
+    it 'waits when the terminal task acquired different lineage or the slot time no longer matches its key' do
+      original.task.update(status: 'task.skipped', parent_id: other.task_id)
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      original.task.update(parent_id: nil)
+      original.update(scheduled_at: now + 1)
+      expect(client.schedule_tasks(now: now + 660)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+    end
+
+    it 'honors original outcomes after a cadence change without borrowing the old definition for new overlap' do
+      original.task.update(status: 'task.skipped')
+      schedule.update(interval: 90)
+      expect(client.schedule_tasks(now: now + 600)).to include(success: true, recorded: 0)
+      expect(original.refresh.status).to eq('task.skipped')
+      expect(other.refresh.completed_at).to be_nil
+      other.task.update(status: 'task.completed')
+      expect(client.schedule_tasks(now: now + 690)).to include(success: true, recorded: 1)
+      expect(other.refresh.status).to eq('task.completed')
+      expect(deliveries.last.last).to include(definition_version: 2, tenant_id: 'example')
+    end
+
+    it 'does not settle a terminal task using a claim read before its tenant changed' do
+      original.task.update(status: 'task.skipped')
+      allow(client).to receive(:schedule_task_outcome).and_wrap_original do |read, **options|
+        read.call(**options).tap do |result|
+          original.task.update(tenant_id: 'other') if result
+        end
+      end
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(2)
+    end
+
+    it 'does not write a terminal outcome onto an occurrence rebound during reconciliation' do
+      original.task.update(status: 'task.skipped')
+      allow(client).to receive(:schedule_task_outcome).and_wrap_original do |read, **options|
+        read.call(**options).tap do |result|
+          original.update(task_id: other.task_id) if result
+        end
+      end
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(original.refresh.completed_at).to be_nil
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.count).to eq(2)
+    end
+
+    it 'keeps a claimed, redirected or mismatched survivor from authorizing another poll' do
+      original.task.update(status: 'task.skipped')
+      task = other.task
+      packet = Legion::JSON.load(task.payload)
+      changes = [{ master_id: original.task_id }, { idempotency_key: 'reserved' },
+                 { payload: Legion::JSON.dump(packet.merge(definition_version: 99)) },
+                 { payload: Legion::JSON.dump(packet.merge(runner_class: 'Other')) }]
+      changes.each do |fields|
+        saved = task.values.slice(*fields.keys)
+        task.update(fields)
+        expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+        task.update(saved)
+      end
+      other.update(occurrence_key: "schedule:999:1:#{now.iso8601(6)}")
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(deliveries.size).to eq(2)
+    end
+
+    it 'rechecks changes to the schedule context before admitting a fresh slot' do
+      original.task.update(status: 'task.skipped')
+      allow(client).to receive(:schedule_claim).and_wrap_original do |claim, **options|
+        schedule.update(context: Legion::JSON.dump({ tenant_id: 'other' }))
+        claim.call(**options)
+      end
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 0)
+      expect(deliveries.size).to eq(2)
+    end
+  end
+
   it 'keeps the stale allowance disabled for a running, claimed or changed task' do
     create_schedule(overlap_policy: 'allow_one_stale')
     expect(client.schedule_tasks(now: now)).to include(recorded: 1)

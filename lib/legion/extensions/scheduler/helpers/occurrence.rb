@@ -8,7 +8,7 @@ module Legion
           private
 
           def schedule_record_due(schedule:, result:, now:)
-            latest = schedule_reconcile(schedule_id: schedule[:id], now: now)
+            latest = schedule_reconcile(schedule: schedule, now: now)
             return unless schedule[:active]
 
             policy = schedule_policy(schedule: schedule)
@@ -47,16 +47,46 @@ module Legion
             return false unless slot[:status] == Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:delivered)
             return false unless slot[:delivered_at] && slot[:delivered_at].to_time <= now - settings.fetch(:stale_queue_after_seconds)
 
-            task = slot.task
-            return false unless task && task[:status] == task_status(name: :queued) && task[:function_id] == schedule[:function_id]
-            return false unless task.values.values_at(:updated, :cancelled_at, :results, :parent_id, :relationship_id, :worker_id).all?(&:nil?)
-
-            inputs = schedule_inputs(schedule: schedule)
-            return false unless task[:tenant_id] == inputs[:context][:tenant_id] && task[:function_args] == json_dump(inputs[:args])
+            task = stale_poll_task(slot: slot)
+            return false unless task && task[:status] == task_status(name: :queued)
+            return false unless task.values.values_at(:updated, :cancelled_at, :results, :parent_id, :master_id, :relationship_id, :worker_id,
+                                                      :task_delay, :idempotency_key, :attempt_id, :execution_token, :completed_at).all?(&:nil?)
 
             packet = schedule_json_hash(value: task[:payload], field: :payload)
-            packet.values_at(:schedule_id, :occurrence_id, :function_id, :args, :tenant_id) ==
-              [schedule[:id], slot[:id], task[:function_id], inputs[:args], task[:tenant_id]]
+            return false unless original_poll?(schedule: schedule, slot: slot, task: task, packet: packet)
+            return false unless packet[:definition_version] == schedule[:definition_version]
+            return false if packet.key?(:overlap_policy) && packet[:overlap_policy] != schedule[:overlap_policy]
+
+            expected = schedule_envelope(function_id: schedule[:function_id], transformation: schedule[:transformation],
+                                         expiration: schedule[:task_ttl], **schedule_inputs(schedule: schedule))
+            packet.except(:schedule_id, :occurrence_id, :definition_version, :overlap_policy) == expected
+          end
+
+          # During the claim, defer a busy task to the next poll. A worker
+          # changing it must finish before we can rely on its queued status.
+          def stale_poll_task(slot:)
+            return slot.task unless data_connection.in_transaction?
+
+            rows = Legion::Data::Model::Task.where(id: slot[:task_id])
+            return rows.for_no_key_update.skip_locked.first if rows.db.database_type == :postgres && rows.supports_skip_locked?
+
+            rows.for_update.first
+          end
+
+          # The original delivery may predate opt-in. Its saved position must
+          # still identify this occurrence, even after a later cadence edit.
+          def original_poll?(schedule:, slot:, task:, packet:)
+            version = packet[:definition_version]
+            return false unless version.is_a?(Integer) && version.positive?
+            return false unless slot[:occurrence_key] == "schedule:#{schedule[:id]}:#{version}:#{slot[:scheduled_at].to_time.getutc.iso8601(6)}"
+            return false unless packet.values_at(:schedule_id, :occurrence_id, :function_id) == [schedule[:id], slot[:id], task[:function_id]]
+            return false unless task[:function_id] == schedule[:function_id]
+
+            scope = %i[tenant_id parent_id master_id relationship_id]
+            return false unless task.values.values_at(*scope) == packet.values_at(*scope)
+
+            packet[:args].is_a?(Hash) && task[:function_args] == json_dump(packet[:args]) &&
+              task[:tenant_id] == schedule_inputs(schedule: schedule)[:context][:tenant_id]
           end
 
           # Commit the version check and unique slot before sending so consumers
@@ -66,6 +96,10 @@ module Legion
             data_connection.transaction do
               claim = models_class::Schedule.where(id: schedule[:id], active: true, lock_version: schedule[:lock_version],
                                                    definition_version: schedule[:definition_version])
+              if schedule[:overlap_policy] == 'allow_one_stale'
+                claim = claim.where(schedule.slice(:function_id, :payload, :context, :transformation, :task_ttl, :overlap_policy, :interval_basis,
+                                                   :misfire_policy))
+              end
               changed = claim.update(lock_version: schedule[:lock_version] + 1)
               next if changed.zero? || models_class::ScheduleOccurrence.first(occurrence_key: key)
               # A late consumer may have started between the initial poll
@@ -111,20 +145,29 @@ module Legion
                                   .update(last_run: slot, updated: now)
           end
 
-          def schedule_reconcile(schedule_id:, now:)
-            occurrences = models_class::ScheduleOccurrence.where(schedule_id: schedule_id)
+          def schedule_reconcile(schedule:, now:)
+            occurrences = models_class::ScheduleOccurrence.where(schedule_id: schedule[:id])
             occurrences.where(completed_at: nil).exclude(task_id: nil).all.each do |occurrence|
-              outcome = schedule_task_outcome(task: occurrence.task, depth: 0, now: now)
+              task = occurrence.task
+              outcome = schedule_task_outcome(task: task, depth: 0, now: now)
               next unless outcome && (outcome[:completed_at] || outcome[:status] != occurrence[:status])
 
+              receipt = occurrences.where(occurrence.values.slice(:id, :task_id, :occurrence_key, :scheduled_at, :status, :completed_at))
+              if schedule[:overlap_policy] == 'allow_one_stale'
+                packet = schedule_json_hash(value: task[:payload], field: :payload)
+                next unless original_poll?(schedule: schedule, slot: occurrence, task: task, packet: packet)
+
+                identity = task.values.slice(:id, :function_id, :tenant_id, :function_args, :payload, :status, :cancelled_at, :parent_id, :master_id,
+                                             :relationship_id, :attempt_id, :execution_token)
+                receipt = receipt.where(Legion::Data::Model::Task.where(identity).exists)
+              end
               data_connection.transaction do
-                changed = occurrences.where(id: occurrence[:id], status: occurrence[:status], completed_at: nil)
-                                     .update(outcome.slice(:completed_at, :status))
+                changed = receipt.update(outcome.slice(:completed_at, :status))
                 next if changed.zero?
 
                 # Recovery after interruption can prove completion without a broker receipt.
                 schedule_advance_cursor(occurrence: occurrence, now: now) if outcome[:completed_at] && !occurrence[:delivered_at]
-                models_class::ScheduleLog.create(schedule_id: schedule_id, task_id: occurrence[:task_id], success: outcome[:success],
+                models_class::ScheduleLog.create(schedule_id: schedule[:id], task_id: occurrence[:task_id], success: outcome[:success],
                                                  status: outcome[:status], created: outcome[:completed_at] || now)
               end
             end

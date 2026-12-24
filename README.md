@@ -68,6 +68,14 @@ outcome arrives. A running or updated task, an unconfirmed send, or two
 outstanding deliveries stop further overlap. Check the destination worker
 and broker before intervening. Ordinary `forbid` schedules continue to wait.
 
+When the original worker reports a terminal outcome, Scheduler checks the
+poll's task, tenant and saved occurrence before recording it. A poll that
+predates opt-in can still finish. An occurrence from a different schedule
+definition, a changed route or a claimed task cannot authorize overlap.
+With two open deliveries, waiting longer or restarting the timer does not
+create another slot. Scheduler never resends the older task or infers its
+outcome from a later poll.
+
 `schedule_tasks` returns `{ success:, recorded:, skipped:, errors: }`. A malformed schedule or failed delivery is logged with its original exception and schedule ID. Other schedules can still run. Programming errors propagate.
 
 The scheduler commits the task and a unique occurrence before publishing, so competing polls cannot submit the same slot. On accepted publication it advances `last_run` to the logical slot and writes a `dispatched` log with `success: nil`. An explicit misfire skip advances the cursor without creating a task. A definite rejection marks the failed task and releases the slot for a later poll. A lost confirmation or an interruption between reservation and delivery recording leaves the slot reserved. Check the target and reconcile unresolved deliveries before retrying them.
