@@ -28,8 +28,12 @@ module Legion
                        overlap: schedule[:overlap_policy] || settings[:overlap_policy],
                        misfire: schedule[:misfire_policy] || settings[:misfire_policy] }
             raise Legion::Extensions::Scheduler::InvalidSchedule, 'unsupported interval_basis' unless %w[scheduled completed].include?(policy[:basis])
-            raise Legion::Extensions::Scheduler::InvalidSchedule, 'unsupported overlap_policy' unless %w[allow forbid].include?(policy[:overlap])
+            unless %w[allow forbid allow_one_stale].include?(policy[:overlap])
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'unsupported overlap_policy'
+            end
             raise Legion::Extensions::Scheduler::InvalidSchedule, 'unsupported misfire_policy' unless %w[coalesce skip catch_up].include?(policy[:misfire])
+
+            validate_stale_overlap!(schedule: schedule, policy: policy) if policy[:overlap] == 'allow_one_stale'
             unless settings[:max_catch_up].is_a?(Integer) && settings[:max_catch_up].positive?
               raise Legion::Extensions::Scheduler::InvalidSchedule, 'max_catch_up must be a positive Integer'
             end
@@ -38,6 +42,18 @@ module Legion
             end
 
             policy
+          end
+
+          def validate_stale_overlap!(schedule:, policy:)
+            unless schedule[:overlap_policy] == 'allow_one_stale' && schedule[:interval] && policy[:basis] == 'scheduled' &&
+                   policy[:misfire] == 'coalesce' && !schedule_transform?(template: schedule[:transformation])
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'allow_one_stale requires a direct, coalescing scheduled interval with explicit opt-in'
+            end
+
+            seconds = settings[:stale_queue_after_seconds]
+            return if seconds.is_a?(Integer) && seconds.positive?
+
+            raise Legion::Extensions::Scheduler::InvalidSchedule, 'stale_queue_after_seconds must be a positive Integer'
           end
 
           def schedule_parse(schedule:)
@@ -180,10 +196,11 @@ module Legion
             end
           end
 
-          def schedule_task_values(options:)
+          def schedule_task_values(options:, overlap_policy: nil)
             status = task_status(name: options.key?(:transformation) ? :transformer_queued : :queued)
+            payload = overlap_policy == 'allow_one_stale' ? options.merge(overlap_policy: overlap_policy) : options
             values = { function_id: options[:function_id], status: status,
-                       function_args: json_dump(options[:args]), payload: json_dump(options) }
+                       function_args: json_dump(options[:args]), payload: json_dump(payload) }
             %i[parent_id master_id relationship_id worker_id tenant_id depth].each do |key|
               values[key] = options[key] if options.key?(key)
             end

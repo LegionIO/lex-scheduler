@@ -28,6 +28,9 @@ module Legion
             result = { success: true, recorded: 0, skipped: 0, errors: [] }
             raise ArgumentError, 'scheduler and task storage must share a database' unless models_class::Schedule.db.equal?(data_connection)
 
+            # A zone-less SQLite timestamp is parsed as local wall time. Keep
+            # the same instant when a caller supplies a UTC or offset clock.
+            now = now.getlocal if now.is_a?(Time) && data_connection.database_type == :sqlite && data_connection.timezone.nil?
             models_class::Schedule.all.each do |row|
               schedule_record_due(schedule: row.values, result: result, now: now)
             rescue Legion::Extensions::Scheduler::InvalidSchedule, Legion::JSON::ParseError, Sequel::Error,

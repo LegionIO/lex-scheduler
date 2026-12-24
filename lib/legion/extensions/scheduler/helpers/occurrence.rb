@@ -13,10 +13,9 @@ module Legion
 
             policy = schedule_policy(schedule: schedule)
             parsed = schedule_parse(schedule: schedule)
-            pending = models_class::ScheduleOccurrence.where(schedule_id: schedule[:id], completed_at: nil).exclude(task_id: nil)
-            return if (policy[:overlap] == 'forbid' ? pending : pending.where(delivered_at: nil)).any?
-
             times = schedule_due_times(schedule: schedule, parsed: parsed, policy: policy, latest: latest, now: now)
+            return if times.empty? || schedule_blocked?(schedule: schedule, overlap: policy[:overlap], now: now)
+
             times.each do |scheduled_at|
               skip = policy[:misfire] == 'skip' && now - scheduled_at > settings[:misfire_grace_seconds]
               claim = schedule_claim(schedule: schedule, scheduled_at: scheduled_at, now: now, skip: skip)
@@ -30,6 +29,36 @@ module Legion
             end
           end
 
+          def schedule_blocked?(schedule:, overlap:, now:)
+            pending = models_class::ScheduleOccurrence.where(schedule_id: schedule[:id], completed_at: nil).exclude(task_id: nil)
+            return pending.any? if overlap == 'forbid'
+            return pending.where(delivered_at: nil).any? if overlap == 'allow'
+
+            slots = pending.limit(2).all
+            return false if slots.empty?
+            return true unless slots.one?
+
+            !stale_queue_slot?(schedule: schedule, slot: slots.first, now: now)
+          end
+
+          # A broker receipt proves publication only. Never resend or settle
+          # an earlier task. Permit one fresh slot on opted-in pollers.
+          def stale_queue_slot?(schedule:, slot:, now:)
+            return false unless slot[:status] == Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:delivered)
+            return false unless slot[:delivered_at] && slot[:delivered_at].to_time <= now - settings.fetch(:stale_queue_after_seconds)
+
+            task = slot.task
+            return false unless task && task[:status] == task_status(name: :queued) && task[:function_id] == schedule[:function_id]
+            return false unless task.values.values_at(:updated, :cancelled_at, :results, :parent_id, :relationship_id, :worker_id).all?(&:nil?)
+
+            inputs = schedule_inputs(schedule: schedule)
+            return false unless task[:tenant_id] == inputs[:context][:tenant_id] && task[:function_args] == json_dump(inputs[:args])
+
+            packet = schedule_json_hash(value: task[:payload], field: :payload)
+            packet.values_at(:schedule_id, :occurrence_id, :function_id, :args, :tenant_id) ==
+              [schedule[:id], slot[:id], task[:function_id], inputs[:args], task[:tenant_id]]
+          end
+
           # Commit the version check and unique slot before sending so consumers
           # see the task and no database connection waits on the broker.
           def schedule_claim(schedule:, scheduled_at:, now:, skip:)
@@ -39,6 +68,9 @@ module Legion
                                                    definition_version: schedule[:definition_version])
               changed = claim.update(lock_version: schedule[:lock_version] + 1)
               next if changed.zero? || models_class::ScheduleOccurrence.first(occurrence_key: key)
+              # A late consumer may have started between the initial poll
+              # and this claim. Recheck before recording the new slot.
+              next if schedule[:overlap_policy] == 'allow_one_stale' && schedule_blocked?(schedule: schedule, overlap: schedule[:overlap_policy], now: now)
 
               occurrence = models_class::ScheduleOccurrence.create(
                 schedule_id: schedule[:id], occurrence_key: key, scheduled_at: scheduled_at, recorded_at: now,
@@ -52,7 +84,7 @@ module Legion
               options = schedule_envelope(function_id: schedule[:function_id], transformation: schedule[:transformation],
                                           expiration: schedule[:task_ttl], **schedule_inputs(schedule: schedule))
               options.merge!(schedule_id: schedule[:id], occurrence_id: occurrence[:id], definition_version: schedule[:definition_version])
-              task = Legion::Data::Model::Task.create(schedule_task_values(options: options))
+              task = Legion::Data::Model::Task.create(schedule_task_values(options: options, overlap_policy: schedule[:overlap_policy]))
               occurrence.update(task_id: task[:id])
               { occurrence: occurrence, options: options, task: task }
             end

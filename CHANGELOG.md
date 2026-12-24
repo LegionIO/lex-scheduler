@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.3] - 2026-12-24
+
+### Added
+- Let an explicitly opted-in, coalescing poller advance to a fresh interval after one confirmed, untouched queued delivery stalls. Preserve the original task and occurrence. Running work, missing broker confirmation and a second unresolved delivery still block overlap.
+
+### Fixed
+- Preserve the elapsed time of a queue receipt when an explicit clock has an offset and SQLite stores local timestamps without a time zone.
+
 ## [0.4.2] - 2026-12-24
 
 ### Fixed

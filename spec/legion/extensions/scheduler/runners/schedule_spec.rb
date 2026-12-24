@@ -37,6 +37,107 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     expect(Legion::Extensions::Scheduler::Data::Model::Schedule[id: schedule_id][:last_run]).to eq(now + 60)
   end
 
+  it 'allows one newer coalesced poll after the enabled grace period and keeps the old receipt unresolved' do
+    id = create_schedule
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    original = Legion::Data::Model::Task.first
+    snapshot = original.values.dup
+    expect(client.schedule_tasks(now: now + 900)).to include(recorded: 0)
+
+    Legion::Extensions::Scheduler::Data::Model::Schedule[id].update(overlap_policy: 'allow_one_stale')
+    Legion::Settings.with_overlay(extensions: { scheduler: { stale_queue_after_seconds: 600 } }) do
+      expect(client.schedule_tasks(now: now + 599)).to include(recorded: 0)
+      expect(client.schedule_tasks(now: now + 600)).to include(recorded: 1)
+    end
+    expect(client.schedule_tasks(now: now + 3600)).to include(recorded: 0)
+    expect(original.refresh.values).to eq(snapshot)
+    slots = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.order(:id).all
+    expect(slots.map(&:scheduled_at)).to eq([now, now + 600])
+    expect(slots.map(&:completed_at)).to eq([nil, nil])
+    expect(deliveries.map { |delivery| delivery.last[:task_id] }).to eq(slots.map(&:task_id))
+    expect(deliveries.last.last).not_to have_key(:overlap_policy)
+    expect(Legion::JSON.load(slots.last.task[:payload])).to include(overlap_policy: 'allow_one_stale')
+    slots.last.task.update(status: 'task.completed')
+    expect(client.schedule_tasks(now: now + 3660)).to include(recorded: 1)
+    expect(slots.first.refresh.completed_at).to be_nil
+    original.update(status: 'task.skipped')
+    expect(client.schedule_tasks(now: now + 3661)).to include(recorded: 0)
+    expect(slots.first.refresh.status).to eq('task.skipped')
+    expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.where(task_id: original.id).order(:id).select_map(:status))
+      .to eq(%w[dispatched task.skipped])
+  end
+
+  it 'records the same instant for an offset clock on SQLite without a configured database zone' do
+    previous = Sequel.database_timezone
+    application = Sequel.application_timezone
+    Sequel.database_timezone = nil
+    Sequel.application_timezone = nil
+    create_schedule(overlap_policy: 'allow_one_stale', created: now.getlocal)
+    offset = Time.now.utc_offset == 32_400 ? '-08:00' : '+09:00'
+    expect(client.schedule_tasks(now: now.getlocal(offset))).to include(recorded: 1)
+    slot = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first
+    expect(slot.delivered_at.to_time).to eq(now)
+    expect(client.schedule_tasks(now: (now + 300).getlocal(offset))).to include(recorded: 1)
+  ensure
+    Sequel.database_timezone = previous
+    Sequel.application_timezone = application
+  end
+
+  it 'keeps the stale allowance disabled for a running, claimed or changed task' do
+    create_schedule(overlap_policy: 'allow_one_stale')
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    task = Legion::Data::Model::Task.first
+    changes = [{ status: 'task.running' }, { tenant_id: 'other' }, { updated: now }, { function_args: '{}' },
+               { payload: '{}' }, { results: '{}' }, { cancelled_at: now }]
+    changes.each do |fields|
+      original = task.values.slice(*fields.keys)
+      task.update(fields)
+      expect(client.schedule_tasks(now: now + 3600)).to include(success: true, recorded: 0)
+      task.update(original)
+    end
+    expect(deliveries.one?).to be(true)
+  end
+
+  it 'preserves an unconfirmed reservation even when stale overlap is enabled' do
+    create_schedule(overlap_policy: 'allow_one_stale')
+    allow(Legion::Transport::Publisher).to receive(:publish).and_return(status: :confirm_timeout, accepted: false)
+    expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    expect(client.schedule_tasks(now: now + 86_400)).to include(success: true, recorded: 0)
+    expect(Legion::Transport::Publisher).to have_received(:publish).once
+  end
+
+  it 'rechecks a delayed consumer that starts between the stale check and the next slot claim' do
+    create_schedule(overlap_policy: 'allow_one_stale')
+    expect(client.schedule_tasks(now: now)).to include(recorded: 1)
+    task = Legion::Data::Model::Task.first
+    allow(client).to receive(:schedule_claim).and_wrap_original do |original, **fields|
+      task.update(status: 'task.running')
+      original.call(**fields)
+    end
+    expect(client.schedule_tasks(now: now + 600)).to include(success: true, recorded: 0)
+    expect(deliveries.size).to eq(1)
+    expect(task.refresh.status).to eq('task.running')
+  end
+
+  it 'requires an explicit direct scheduled interval and a positive stale threshold' do
+    id = create_schedule(overlap_policy: 'allow_one_stale')
+    schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+    Legion::Settings.with_overlay(extensions: { scheduler: { stale_queue_after_seconds: 0 } }) do
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    end
+    [{ interval_basis: 'completed' }, { misfire_policy: 'catch_up' }, { transformation: '$.result' }].each do |fields|
+      original = schedule.values.slice(*fields.keys)
+      schedule.update(fields)
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+      schedule.update(original)
+    end
+    schedule.update(overlap_policy: nil)
+    Legion::Settings.with_overlay(extensions: { scheduler: { overlap_policy: 'allow_one_stale' } }) do
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+    end
+    expect(deliveries).to be_empty
+  end
+
   it 'fails on an invalid cron without advancing the cursor or creating a task' do
     schedule_id = create_schedule(interval: nil, cron: 'not a cron')
     expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)

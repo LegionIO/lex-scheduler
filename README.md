@@ -42,7 +42,8 @@ The following defaults live under `extensions.scheduler`.
 |---|---|---|
 | `poll_interval_seconds` | `1` | Interval between actor polls |
 | `interval_basis` | `scheduled` | Use a fixed cadence or set `completed` to wait one interval from the last task outcome |
-| `overlap_policy` | `forbid` | Wait for unfinished work or set `allow` for overlapping slots |
+| `overlap_policy` | `forbid` | Wait for unfinished work or set `allow` for overlapping slots. Individual recurring pollers can select `allow_one_stale` |
+| `stale_queue_after_seconds` | `300` | Minimum age of a broker-confirmed queue receipt before `allow_one_stale` permits a fresh slot |
 | `misfire_policy` | `coalesce` | Select the latest missed slot, use `catch_up` for oldest first or use `skip` for slots beyond the grace period |
 | `misfire_grace_seconds` | `60` | Maximum lateness accepted by `skip` |
 | `max_catch_up` | `100` | Maximum slots considered per catch-up poll |
@@ -53,6 +54,19 @@ The following defaults live under `extensions.scheduler`.
 Queue arguments must match any existing broker declaration. The `lex.scheduler` exchange routes `schedule` and `lex.scheduler.runners.schedule.#` to the existing queue. `push_refresh` sends a legacy refresh and `refresh` remains a no-op. Only the singleton scheduling timer polls automatically.
 
 ## Delivery and completion
+
+Use `allow_one_stale` only on an idempotent poller that marks active work
+and checks the saved occurrence ID before starting a late delivery. Select
+it on the individual schedule with a fixed interval, scheduled timing,
+coalescing and no transformation. Scheduler writes the policy into the
+stored task envelope and preserves the function's existing arguments.
+
+After the grace period Scheduler can submit the latest distinct slot while
+one matching, broker-confirmed task remains untouched in `task.queued`.
+The original task keeps its ID and remains unresolved until its actual
+outcome arrives. A running or updated task, an unconfirmed send, or two
+outstanding deliveries stop further overlap. Check the destination worker
+and broker before intervening. Ordinary `forbid` schedules continue to wait.
 
 `schedule_tasks` returns `{ success:, recorded:, skipped:, errors: }`. A malformed schedule or failed delivery is logged with its original exception and schedule ID. Other schedules can still run. Programming errors propagate.
 
