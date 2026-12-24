@@ -184,7 +184,7 @@ module Legion
             status = task_status(name: options.key?(:transformation) ? :transformer_queued : :queued)
             values = { function_id: options[:function_id], status: status,
                        function_args: json_dump(options[:args]), payload: json_dump(options) }
-            %i[parent_id master_id relationship_id worker_id depth].each do |key|
+            %i[parent_id master_id relationship_id worker_id tenant_id depth].each do |key|
               values[key] = options[key] if options.key?(key)
             end
             values

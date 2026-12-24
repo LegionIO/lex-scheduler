@@ -129,9 +129,9 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
 
   [nil, '{"value": <%= value %>}'].each do |transformation|
     it "keeps business input separate from authoritative target for #{transformation ? 'transform' : 'direct'} dispatch" do
-      payload = { function_id: 999, function: 'hijack', runner_class: 'Bad', task_id: 999, principal_id: 'admin', value: 7 }
+      payload = { function_id: 999, function: 'hijack', runner_class: 'Bad', task_id: 999, principal_id: 'admin', tenant_id: 'ignored', value: 7 }
       context = { function_id: 999, function: 'hijack', runner_class: 'Bad', task_id: 999,
-                  principal_id: 'service-id', principal_type: 'service', correlation_id: 'trace',
+                  principal_id: 'service-id', principal_type: 'service', tenant_id: 'example', correlation_id: 'trace',
                   engine: 'erb', schema: { type: 'object' }, engine_options: { strict: true }, depth: 2 }
       create_schedule(payload: Legion::JSON.dump(payload), context: Legion::JSON.dump(context), transformation: transformation)
       expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
@@ -141,6 +141,8 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
                                  engine: 'erb', schema: { type: 'object' }, engine_options: { strict: true }, depth: 2)
       expect(options[:task_id]).to eq(Legion::Data::Model::Task.first[:id])
       expect(properties.headers[:task_id]).to eq(options[:task_id])
+      expect(options[:tenant_id]).to eq('example')
+      expect(Legion::Data::Model::Task.first[:tenant_id]).to eq(options[:tenant_id])
       expect(info.routing_key).to eq(transformation ? 'task.subtask.transform' : 'example.jobs.perform')
       expect(Legion::Data::Model::Task.first[:status]).to eq(transformation ? 'transformer.queued' : 'task.queued')
       expect(Legion::JSON.load(Legion::Data::Model::Task.first[:function_args])).to eq(payload)

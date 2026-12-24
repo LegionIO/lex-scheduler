@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.2] - 2026-12-24
+
+### Fixed
+- Preserve the scheduled tenant on the stored task so Tasker can verify the same scope on a completion. This applies to direct and transformed jobs.
+
 ## [0.4.1] - 2026-12-23
 
 ### Fixed
