@@ -45,6 +45,7 @@ require 'legion/extensions/scheduler'
 require 'legion/extensions/scheduler/data/models/schedule'
 require 'legion/extensions/scheduler/data/models/schedule_log'
 require 'legion/extensions/scheduler/data/models/schedule_occurrence'
+require 'legion/extensions/scheduler/data/models/schedule_collector_recovery'
 require 'legion/extensions/scheduler/client'
 
 Legion::Transport::Spool.setup(directory: File.join(SCHEDULER_SPEC_DIRECTORY, 'spool'))
@@ -62,6 +63,7 @@ RSpec.configure do |config|
   end
   config.before do
     Legion::Transport::Local.reset!
+    Legion::Extensions::Scheduler::Data::Model::ScheduleCollectorRecovery.dataset.delete
     Legion::Extensions::Scheduler::Data::Model::ScheduleLog.dataset.delete
     Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.dataset.delete
     Legion::Extensions::Scheduler::Data::Model::Schedule.dataset.delete

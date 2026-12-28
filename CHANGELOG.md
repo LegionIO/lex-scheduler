@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.6] - 2026-12-28
+
+### Added
+- Recover stalled read-only GitHub collector polls through one durable publication admission per original task and occurrence. Require the existing schedule opt-in, tracked repository and unchanged native execution scope; preserve original receipts and uncertain delivery outcomes.
+- Add migration 009 for recovery admissions and report confirmed recovery publications separately from unknown sends. Duplicate ticks and interrupted startup cannot spend another publication attempt.
+
 ## [0.4.5] - 2026-12-24
 
 ### Fixed

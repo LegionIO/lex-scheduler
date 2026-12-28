@@ -2,6 +2,7 @@
 
 require 'legion/extensions/scheduler/helpers/schedule'
 require 'legion/extensions/scheduler/helpers/occurrence'
+require 'legion/extensions/scheduler/helpers/collector_recovery'
 require 'legion/transport'
 require 'legion/transport/messages/dynamic'
 require 'legion/transport/messages/subtask'
@@ -16,6 +17,7 @@ module Legion
 
           include Legion::Extensions::Scheduler::Helpers::Schedule
           include Legion::Extensions::Scheduler::Helpers::Occurrence
+          include Legion::Extensions::Scheduler::Helpers::CollectorRecovery
 
           def push_refresh(**)
             Legion::Extensions::Scheduler::Transport::Messages::Refresh.new.publish
@@ -40,6 +42,7 @@ module Legion
               result[:success] = false
               result[:errors] << { schedule_id: row[:id], error: e.message }
             end
+            schedule_recover_collectors(result: result, now: now)
             result
           end
 
