@@ -4,11 +4,9 @@ source 'https://rubygems.org'
 
 gemspec
 
-companion_root = File.expand_path('.ci-dependencies', __dir__)
-companion_root = File.expand_path('..', __dir__) unless Dir.exist?(companion_root)
-%w[legion-settings legion-data lex-tasker legion-transport].each do |name|
-  path = File.join(companion_root, name)
-  gem name, path: path if File.file?(File.join(path, "#{name}.gemspec"))
+%w[legion-settings legion-data legion-transport].each do |name|
+  path = File.expand_path("../../#{name}", __dir__)
+  gem name, path: path if File.directory?(path) && File.file?(File.join(path, "#{name}.gemspec"))
 end
 
 group :test do

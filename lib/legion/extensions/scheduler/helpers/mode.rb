@@ -15,7 +15,7 @@ module Legion
           private
 
           def scheduler_current_mode
-            raise ArgumentError, 'scheduler operating modes require connected cache' unless Legion::Cache.respond_to?(:connected?) && cache_connected?
+            raise ArgumentError, 'scheduler operating modes require connected cache' unless cache_connected?
 
             cache_get('scheduler_operating_mode') || settings[:default_mode]
           end
