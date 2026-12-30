@@ -25,6 +25,123 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
                                          payload: Legion::JSON.dump({ value: 7 }) }.merge(values))
   end
 
+  describe '#reconcile_schedule' do
+    let(:definition) do
+      { name: 'owned', function_id: function_id, interval: 60, task_ttl: 0,
+        payload: { value: false, count: 0, items: [], label: '' }, context: { tenant_id: 'example', debug: false } }
+    end
+
+    it 'previews, creates inactive and exactly replays without publishing or churning revisions' do
+      preview = client.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: definition)
+      expect(preview).to include(success: true, changed: true, dry_run: true, schedule_id: nil, current_revision: nil, proposed_revision: 0)
+      expect(preview[:definition]).to include(payload: definition[:payload], context: definition[:context], task_ttl: 0)
+      expect(Legion::Extensions::Scheduler::Data::Model::Schedule.count).to eq(0)
+      created = client.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: definition, dry_run: false)
+      expect(created).to include(success: true, changed: true, active: false, current_revision: 0, definition_version: 1)
+      id = created.fetch(:schedule_id)
+      expect(client.reconcile_schedule(schedule_id: id, expected_revision: 0, definition: definition)).to include(changed: false, proposed_revision: 0)
+      expect(client.reconcile_schedule(schedule_id: id, expected_revision: 0, definition: preview[:definition], dry_run: false))
+        .to include(changed: false, current_revision: 0, definition_version: 1)
+      expect(client.reconcile_schedule(schedule_id: id, expected_revision: 0, definition: definition, activate: true, dry_run: false))
+        .to include(changed: true, current_revision: 1, definition_version: 1, active: true)
+      expect(Legion::Data::Model::Task.count).to eq(0)
+      expect(deliveries).to be_empty
+    end
+
+    it 'changes a definition in place, retains uncertain work and refuses a stale revision or changed scope' do
+      id = create_schedule(name: 'owned', last_run: now - 60, context: Legion::JSON.dump(definition[:context]))
+      schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+      task = Legion::Data::Model::Task.create(function_id: function_id, tenant_id: 'example', status: 'task.queued', function_args: '{}', payload: '{}')
+      occurrence = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.create(
+        schedule_id: id, task_id: task.id, occurrence_key: "schedule:#{id}:1:original",
+        scheduled_at: now - 60, recorded_at: now - 60, status: 'schedule.recorded'
+      )
+      log = Legion::Extensions::Scheduler::Data::Model::ScheduleLog.create(schedule_id: id, function_id: function_id, status: 'dispatched')
+      history = [occurrence.values.dup, log.values.dup, task.values.dup]
+      definition[:interval] = 120
+      expect(client.reconcile_schedule(schedule_id: id, definition: definition, expected_revision: 0, dry_run: false))
+        .to include(success: true, changed: true, schedule_id: id, current_revision: 1, definition_version: 2, active: false)
+      expect(schedule.refresh.values).to include(interval: 120, last_run: now - 60, created: now)
+      expect([occurrence.refresh.values, log.refresh.values, task.refresh.values]).to eq(history)
+      saved = schedule.values.dup
+      expect(client.reconcile_schedule(schedule_id: id, definition: definition, expected_revision: 0, dry_run: false))
+        .to eq(success: false, changed: false, reason: :revision_conflict)
+      expect(client.reconcile_schedule(schedule_id: id, definition: definition.merge(context: { tenant_id: 'other' }), expected_revision: 1, dry_run: false))
+        .to include(success: false, reason: :revision_conflict)
+      expect(schedule.refresh.values).to eq(saved)
+      expect(deliveries).to be_empty
+    end
+
+    it 'holds expected absence and rejects an ambiguous name within the same scope' do
+      id = create_schedule(name: 'owned', context: Legion::JSON.dump(definition[:context]))
+      expect(client.reconcile_schedule(schedule_id: nil, definition: definition, expected_revision: nil, dry_run: false))
+        .to include(success: false, reason: :revision_conflict)
+      create_schedule(name: 'owned', context: Legion::JSON.dump(definition[:context]))
+      expect(client.reconcile_schedule(schedule_id: id, definition: definition, expected_revision: 0))
+        .to include(success: false, reason: :revision_conflict)
+      expect(Legion::Extensions::Scheduler::Data::Model::Schedule.count).to eq(2)
+    end
+
+    it 'keeps independent tenant names distinct while treating missing and nil scope as the same absence' do
+      create_schedule(name: 'owned', context: Legion::JSON.dump(definition[:context]))
+      expect(client.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: definition.merge(context: { tenant_id: 'other' }), dry_run: false))
+        .to include(success: true)
+      create_schedule(name: 'unscoped')
+      expect(client.reconcile_schedule(schedule_id: nil, expected_revision: nil,
+                                       definition: definition.merge(name: 'unscoped', context: { tenant_id: nil }), dry_run: false))
+        .to include(success: false, reason: :revision_conflict)
+    end
+
+    it 'detects a legacy definition write that did not advance lock_version before applying' do
+      id = create_schedule(name: 'owned', context: Legion::JSON.dump(definition[:context]))
+      allow(client).to receive(:schedule_apply_definition).and_wrap_original do |apply, **arguments|
+        Legion::Extensions::Scheduler::Data::Model::Schedule[id].update(payload: Legion::JSON.dump({ value: 'other writer' }))
+        apply.call(**arguments)
+      end
+      expect(client.reconcile_schedule(schedule_id: id, expected_revision: 0, definition: definition, dry_run: false))
+        .to include(success: false, reason: :revision_conflict)
+      schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+      expect(Legion::JSON.load(schedule[:payload])).to eq(value: 'other writer')
+      expect(schedule[:lock_version]).to eq(0)
+    end
+
+    it 'serializes competing expected-absence creations without a second schedule' do
+      function_id
+      ready = Queue.new
+      start = Queue.new
+      workers = Array.new(2) do
+        Thread.new do
+          ready << true
+          start.pop
+          Legion::Extensions::Scheduler::Client.new.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: definition, dry_run: false)
+        end
+      end
+      2.times { ready.pop }
+      2.times { start << true }
+      results = workers.map(&:value)
+      expect(results.count { |result| result[:success] }).to eq(1)
+      expect(results.count { |result| result[:reason] == :revision_conflict }).to eq(1)
+      expect(Legion::Extensions::Scheduler::Data::Model::Schedule.count).to eq(1)
+    end
+
+    it 'rejects invalid definitions and control inputs before mutation, including disabled registered targets' do
+      [{ id: 9 }, { last_run: now }, { lock_version: 9 }, { active: true }, { definition_version: 9 }, { interval: 0 },
+       { cron: '* * * * *' }, { overlap_policy: 'other' }, { payload: false }].each do |extra|
+        expect { client.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: definition.merge(extra), dry_run: false) }
+          .to raise_error(Legion::Extensions::Scheduler::InvalidSchedule)
+      end
+      expect { client.reconcile_schedule(schedule_id: nil, expected_revision: 0, definition: definition) }
+        .to raise_error(Legion::Extensions::Scheduler::InvalidSchedule)
+      expect { client.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: definition, activate: 'true') }
+        .to raise_error(Legion::Extensions::Scheduler::InvalidSchedule)
+      Legion::Data::Model::Function[function_id].update(active: false)
+      expect { client.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: definition, activate: true, dry_run: false) }
+        .to raise_error(Legion::Extensions::Scheduler::InvalidSchedule, /disabled/)
+      expect(Legion::Extensions::Scheduler::Data::Model::Schedule.count).to eq(0)
+      expect(deliveries).to be_empty
+    end
+  end
+
   it 'publishes an interval once per due slot and logs dispatch without claiming task completion' do
     schedule_id = create_schedule(overlap_policy: 'allow')
     expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)

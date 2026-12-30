@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/scheduler/helpers/schedule'
+require 'legion/extensions/scheduler/helpers/reconciliation'
 require 'legion/extensions/scheduler/helpers/occurrence'
 require 'legion/extensions/scheduler/helpers/collector_recovery'
 require 'legion/transport'
@@ -16,8 +17,46 @@ module Legion
           extend self # -- Client includes these public runner methods.
 
           include Legion::Extensions::Scheduler::Helpers::Schedule
+          include Legion::Extensions::Scheduler::Helpers::Reconciliation
           include Legion::Extensions::Scheduler::Helpers::Occurrence
           include Legion::Extensions::Scheduler::Helpers::CollectorRecovery
+
+          # The standalone Client has no host dependency. A daemon supplies its
+          # canonical DSL before loading runners; no substitute DSL is installed.
+          if Legion::Extensions.const_defined?(:Definitions, false)
+            extend Legion::Extensions::Definitions
+
+            definition :reconcile_schedule,
+                       desc: 'Validate or revise a schedule without replacing its identity or history',
+                       remote_invocable: false, mcp_exposed: false,
+                       inputs: {
+                         schedule_id: { type: :integer, required: true, nullable: true }, definition: { type: :object, required: true },
+                         expected_revision: { type: :integer, required: true, nullable: true },
+                         activate: { type: :boolean, default: false }, dry_run: { type: :boolean, default: true }
+                       },
+                       outputs: {
+                         success: { type: :boolean }, changed: { type: :boolean }, dry_run: { type: :boolean },
+                         schedule_id: { type: :integer }, current_revision: { type: :integer }, proposed_revision: { type: :integer },
+                         definition: { type: :object }, definition_version: { type: :integer }, active: { type: :boolean }, reason: { type: :symbol }
+                       }
+          end
+
+          def reconcile_schedule(schedule_id:, definition:, expected_revision:, activate: false, dry_run: true, **)
+            schedule_reconciliation_input!(schedule_id: schedule_id, definition: definition, expected_revision: expected_revision,
+                                           activate: activate, dry_run: dry_run)
+            proposed = schedule_reconciliation_definition(definition: definition)
+            prior = models_class::Schedule[schedule_id]&.values&.dup unless schedule_id.nil?
+            if schedule_reconciliation_conflict?(prior: prior, proposed: proposed, schedule_id: schedule_id, expected_revision: expected_revision)
+              { success: false, changed: false, reason: :revision_conflict }
+            elsif dry_run
+              schedule_preview_definition(prior: prior, proposed: proposed, activate: activate)
+            else
+              schedule_apply_definition(prior: prior, proposed: proposed, activate: activate)
+            end
+          rescue Sequel::SerializationFailure => e
+            handle_exception(e, level: :warn, operation: :reconcile_schedule, schedule_id: schedule_id)
+            schedule_revision_conflict
+          end
 
           def push_refresh(**)
             Legion::Extensions::Scheduler::Transport::Messages::Refresh.new.publish

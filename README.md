@@ -34,6 +34,27 @@ When a schedule has `context.tenant_id`, Scheduler records that tenant on the ta
 
 Optional schedule fields include `transformation`, `task_ttl` in milliseconds and per-schedule `interval_basis`, `overlap_policy` and `misfire_policy`. Updating only `cron` replaces an interval and updating only `interval` replaces a cron. A cadence change increments `definition_version` unless the caller supplies it explicitly. A revised one-shot runs once under that new version. Deactivation stops new submissions while task outcomes continue to be reconciled.
 
+## Reconcile an owned schedule
+
+Use `Client#reconcile_schedule` for a complete definition replacement with revision checking. Supply `schedule_id: nil` and `expected_revision: nil` only to create a name that is absent in that scope. Calls preview by default; `dry_run: false` applies and `activate: true` explicitly enables the schedule.
+
+```ruby
+client = Legion::Extensions::Scheduler::Client.new
+preview = client.reconcile_schedule(
+  schedule_id: nil, expected_revision: nil,
+  definition: { name: 'owned-poll', function_id: 42, interval: 60, payload: { account_id: 123 }, context: { tenant_id: 'example' } }
+)
+created = client.reconcile_schedule(schedule_id: nil, expected_revision: nil, definition: preview[:definition], dry_run: false)
+client.reconcile_schedule(schedule_id: created[:schedule_id], expected_revision: created[:current_revision],
+                          definition: preview[:definition].merge(interval: 120), dry_run: false)
+```
+
+Only `name`, `function_id`, `cron`, `interval`, `payload`, `context`, `transformation`, `task_ttl`, `interval_basis`, `overlap_policy` and `misfire_policy` belong in the definition. Payload and context accept objects or their existing JSON representation. Stored transformations are strings. Omitted optional fields become empty objects or `nil`; supply the complete desired definition on every call. Target registration, clock and policies are validated for previews and applications. Reconciliation publishes no task.
+
+Existing rows keep their tenant, principal, worker and chain/relationship scope, creation time, cursor and all occurrence/log references. Scope changes, duplicate names in the same scope and stale revisions return `{ success: false, changed: false, reason: :revision_conflict }`. Invalid input raises `InvalidSchedule`. A definition change increments `definition_version` and `lock_version`; activation alone increments `lock_version`. Exact replays increment neither. Apply returns the saved `current_revision` for the next request. Other writers that change a saved definition during reconciliation cause a conflict even if they did not increment its lock version.
+
+The host registers this operation with `remote_invocable: false` and `mcp_exposed: false` through its canonical definitions DSL. The standalone Client retains its existing host-free loading path and directly exposes the same operation. Existing dispatch, framework controls and configured schedules retain their behavior.
+
 ## Settings
 
 The following defaults live under `extensions.scheduler`.
@@ -106,6 +127,8 @@ client.send_task(function_id: 42, args: { account_id: 123 }, idempotency_key: 'r
 `send_task` publishes synchronously and returns `{ success:, created:, task:, status: }`. The optional idempotency key reuses a task for the same function while its row exists. Omitting it creates a new task. Legacy top-level business keywords and task metadata are also accepted. `data_model:` selects a scheduler model namespace and `fugit:` selects a parser.
 
 ## Operating modes
+
+These inherited cache-based interfaces remain for compatibility while installed registrations, schedules, relationships and external callers are inventoried. Ordinary scheduling and `Client#schedule_tasks`, `Client#send_task` and `Client#reconcile_schedule` do not use operating modes. Tick owns its separate mode-transition operation; Scheduler does not forward requests to it.
 
 With a connected cache, use `ModeScheduler#evaluate_mode`, `ModeTransition#transition(mode:, force: false)` or `EmergencyPromotion#promote(event_type:)`. Mode transitions protect critical tasks unless forced.
 

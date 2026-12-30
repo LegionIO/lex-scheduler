@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.7] - 2026-12-30
+
+### Added
+- Preview and reconcile complete schedule definitions through the Schedule runner and standalone Client. Require an expected revision or explicit expected absence, preserve scope, IDs, cursor and history, and never publish from reconciliation.
+- Create schedules inactive by default and change activation without revising their definition. Exact replays retain both revision counters.
+
 ## [0.4.6] - 2026-12-28
 
 ### Added
