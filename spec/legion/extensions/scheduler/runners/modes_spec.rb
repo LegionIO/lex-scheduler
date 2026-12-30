@@ -5,7 +5,7 @@ require 'legion/extensions/scheduler/runners/mode_transition'
 require 'legion/extensions/scheduler/runners/mode_scheduler'
 require 'legion/extensions/scheduler/runners/emergency_promotion'
 
-RSpec.describe 'Scheduler operating mode policy' do
+RSpec.describe 'Retained scheduler mode compatibility' do
   let(:runner) { Legion::Extensions::Scheduler::Runners::ModeTransition }
   let(:mode_scheduler) { Legion::Extensions::Scheduler::Runners::ModeScheduler }
   let(:emergency_promotion) { Legion::Extensions::Scheduler::Runners::EmergencyPromotion }
@@ -41,13 +41,13 @@ RSpec.describe 'Scheduler operating mode policy' do
     expect(emergency_promotion.promote('event_type' => nil)).to be_nil
   end
 
-  it 'uses configured hour and emergency policies rather than hardcoded active mode' do
-    Legion::Settings.with_overlay(extensions: { scheduler: { mode_schedule: { active: [3] }, default_mode: 'maintenance',
-                                                           emergency_mode: 'idle', emergency_patterns: ['priority'] } }) do
-      expect(mode_scheduler.evaluate_mode(now: Time.utc(2026, 10, 30, 3))).to include(success: true, mode: 'active')
-      expect(emergency_promotion.promote(event_type: 'priority-event')).to include(success: true, mode: 'idle')
-      expect(runner.cache_get('scheduler_operating_mode')).to eq('idle')
-    end
+  it 'retains independently configured generic hour and emergency semantics until its consumer migrates' do
+    Legion::Settings.loader.settings[:extensions][:scheduler].merge!(
+      modes: %w[quiet busy], mode_schedule: { busy: [3] }, default_mode: 'quiet', emergency_mode: 'quiet', emergency_patterns: ['priority']
+    )
+    expect(mode_scheduler.evaluate_mode(now: Time.utc(2026, 10, 30, 3))).to include(success: true, mode: 'busy')
+    expect(emergency_promotion.promote(event_type: 'priority-event')).to include(success: true, mode: 'quiet')
+    expect(runner.cache_get('scheduler_operating_mode')).to eq('quiet')
   end
 
   it 'keeps configured modes restricted through client initialization and later live changes' do
