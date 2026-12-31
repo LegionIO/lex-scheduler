@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.9] - 2026-12-31
+
+### Fixed
+- Read optional GitHub collector saved replies from the GitHub extension's native model namespace, preserving the original tenant, repository and pending task identity.
+
 ## [0.4.8] - 2026-12-31
 
 ### Added

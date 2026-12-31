@@ -105,6 +105,19 @@ RSpec.describe Legion::Extensions::Scheduler::Helpers::CollectorRecovery do
     expect(deliveries.first).not_to have_key(:overlap_policy)
   end
 
+  it 'recognizes a saved reply only for the same task in the optional GitHub owner' do
+    task = create_stalled_poll(tenant_id: 'example').fetch(:task)
+    expect(client.send(:collector_detect_reply_mode, task: task.values)).to eq('republish')
+    feed = { pending_task_id: task.id }
+    model = double('GitHub technical feeds')
+    stub_const('Legion::Extensions::Github::Data::Model::GithubTechnicalFeed', model)
+    allow(model).to receive(:where).with({ tenant_id: 'example', repository: 'LegionIO/LegionIO' }).and_return([feed])
+
+    expect(client.send(:collector_detect_reply_mode, task: task.values)).to eq('saved_reply')
+    feed[:pending_task_id] = task.id + 1
+    expect(client.send(:collector_detect_reply_mode, task: task.values)).to eq('republish')
+  end
+
   it 'does not admit a task already admitted for recovery on a subsequent tick' do
     create_stalled_poll
     client.schedule_tasks(now: now)

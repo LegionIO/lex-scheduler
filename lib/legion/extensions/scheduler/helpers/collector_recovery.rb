@@ -348,7 +348,7 @@ module Legion
           end
 
           def collector_saved_reply_for?(task:)
-            return false unless defined?(Legion::Data::Model::Github::GithubTechnicalFeed)
+            return false unless defined?(Legion::Extensions::Github::Data::Model::GithubTechnicalFeed)
 
             args = task[:function_args]
             return false unless args.is_a?(String)
@@ -357,7 +357,7 @@ module Legion
             return false unless parsed.is_a?(Hash) && parsed[:repository].is_a?(String)
 
             scope = { tenant_id: task[:tenant_id].to_s, repository: parsed[:repository] }
-            feed = Legion::Data::Model::Github::GithubTechnicalFeed.where(scope).first
+            feed = Legion::Extensions::Github::Data::Model::GithubTechnicalFeed.where(scope).first
             feed && feed[:pending_task_id] == task[:id]
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: :collector_saved_reply_check,
