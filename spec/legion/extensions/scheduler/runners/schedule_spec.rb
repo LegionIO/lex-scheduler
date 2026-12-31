@@ -48,9 +48,13 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
       expect(deliveries).to be_empty
     end
 
-    it 'changes a definition in place, retains uncertain work and refuses a stale revision or changed scope' do
-      id = create_schedule(name: 'owned', last_run: now - 60, context: Legion::JSON.dump(definition[:context]))
+    it 'revises and reverses a captured definition in place while retaining uncertain work and refusing conflicts' do
+      id = create_schedule(name: 'owned', active: false, last_run: now - 60, context: Legion::JSON.dump(definition[:context]))
       schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+      captured = schedule.values.slice(*%i[name function_id cron interval payload context transformation task_ttl interval_basis overlap_policy misfire_policy])
+      preview = client.reconcile_schedule(schedule_id: id, definition: captured, expected_revision: 0)
+      expect(preview).to include(success: true, changed: false, dry_run: true, schedule_id: id, current_revision: 0, proposed_revision: 0)
+      captured = preview.fetch(:definition)
       task = Legion::Data::Model::Task.create(function_id: function_id, tenant_id: 'example', status: 'task.queued', function_args: '{}', payload: '{}')
       occurrence = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.create(
         schedule_id: id, task_id: task.id, occurrence_key: "schedule:#{id}:1:original",
@@ -69,6 +73,12 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
       expect(client.reconcile_schedule(schedule_id: id, definition: definition.merge(context: { tenant_id: 'other' }), expected_revision: 1, dry_run: false))
         .to include(success: false, reason: :revision_conflict)
       expect(schedule.refresh.values).to eq(saved)
+      expect(client.reconcile_schedule(schedule_id: id, definition: captured, expected_revision: 1, dry_run: false))
+        .to include(success: true, changed: true, schedule_id: id, current_revision: 2, definition_version: 3, active: false)
+      expect(schedule.refresh.values).to include(interval: 60, last_run: now - 60, created: now)
+      expect(client.reconcile_schedule(schedule_id: id, definition: captured, expected_revision: 2, dry_run: false))
+        .to include(success: true, changed: false, current_revision: 2, definition_version: 3, active: false)
+      expect([occurrence.refresh.values, log.refresh.values, task.refresh.values]).to eq(history)
       expect(deliveries).to be_empty
     end
 
