@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.8] - 2026-12-31
+
+### Added
+- Native Client regression coverage for previewing and reversing an inactive schedule's captured canonical definition with expected revisions. Verify retained IDs, scope, cursor and uncertain task/occurrence/log history, no dispatch and no revision churn on replay. The scheduling implementation is unchanged.
+
 ## [0.4.7] - 2026-12-30
 
 ### Added
