@@ -2,8 +2,9 @@
 
 ## [0.4.9] - 2026-12-31
 
-### Fixed
-- Read optional GitHub collector saved replies from the GitHub extension's native model namespace, preserving the original tenant, repository and pending task identity.
+### Changed
+- Scheduler no longer scans for stalled GitHub polls, looks up saved replies or republishes original collector tasks. The `collector_recovery` setting and the optional `recovery_publications` and `recovery_unknown` counters are retired.
+- Migration 009 and historical admissions remain intact. Generic scheduling still reserves uncertain deliveries, permits one fresh slot with `allow_one_stale` and reconciles terminal task outcomes after restart.
 
 ## [0.4.8] - 2026-12-31
 

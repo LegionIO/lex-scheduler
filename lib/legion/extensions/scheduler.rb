@@ -17,7 +17,7 @@ module Legion
         recorded: 'schedule.recorded', delivered: 'schedule.delivered', skipped: 'schedule.skipped'
       }.freeze
 
-      # Migrations 001-008 ship under scheduler/data/migrations; the reminder cop does not inspect the filesystem.
+      # Migrations 001-009 ship under scheduler/data/migrations. The reminder cop does not inspect the filesystem.
       def self.data_required? # rubocop:disable Legion/Extension/DataRequiredWithoutMigrations
         true
       end
@@ -41,8 +41,7 @@ module Legion
           default_mode:              'active',
           emergency_mode:            'active',
           emergency_patterns:        %w[extinction consent_violation],
-          mode_cache_ttl_seconds:    3600,
-          collector_recovery:        { enabled: true, grace_seconds: 600, max_age_seconds: 604_800, batch_size: 5 }
+          mode_cache_ttl_seconds:    3600
         }
       end
     end

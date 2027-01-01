@@ -13,7 +13,14 @@ Use Ruby 3.4+, legion-settings 1.4.5+, legion-data 1.11.0+ and legion-transport 
 - Upgrading from 0.3 installs `007_schedule_occurrences` unchanged.
 - Databases already at the main version of 007 keep their schedules, logs and occurrences.
 - Migration 008 adds the missing columns and occurrence table on databases that ran the context-only version of 007.
+- Migration 009 and the `ScheduleCollectorRecovery` model remain available for historical receipts. Scheduler 0.4.9 leaves all existing admissions, snapshots and `reply_mode` values unchanged.
 - If you ran the development Tasker outbox, reconcile pending deliveries before switching publishers. Scheduler will not republish unresolved records automatically.
+
+### Upgrading GitHub pollers to 0.4.9
+
+Scheduler no longer scans for stalled GitHub polls, checks repository eligibility, reads saved replies or republishes original collector tasks. It ignores the old `extensions.scheduler.collector_recovery` setting. If your installation relies on automatic collector recovery, verify the GitHub workflow can reconcile the original operation before upgrading. A later poll cannot settle an uncertain send.
+
+Ordinary schedules still dispatch to the registered source runner. For follow-up jobs, configure persisted chains and relationships. After eligible source completion, the framework sends a subtask check to Tasker, which selects the next job. The scheduling timer performs no relationship checks of its own.
 
 ## Schedule definitions
 
@@ -97,7 +104,7 @@ With two open deliveries, waiting longer or restarting the timer does not
 create another slot. Scheduler never resends the older task or infers its
 outcome from a later poll.
 
-`schedule_tasks` returns `{ success:, recorded:, skipped:, errors: }`. A malformed schedule or failed delivery is logged with its original exception and schedule ID. Other schedules can still run. Programming errors propagate.
+`schedule_tasks` returns `{ success:, recorded:, skipped:, errors: }`. The collector-only `recovery_publications` and `recovery_unknown` counters are gone in 0.4.9. A malformed schedule or failed delivery is logged with its original exception and schedule ID. Other schedules can still run. Programming errors propagate.
 
 The scheduler commits the task and a unique occurrence before publishing, so competing polls cannot submit the same slot. On accepted publication it advances `last_run` to the logical slot and writes a `dispatched` log with `success: nil`. An explicit misfire skip advances the cursor without creating a task. A definite rejection marks the failed task and releases the slot for a later poll. A lost confirmation or an interruption between reservation and delivery recording leaves the slot reserved. Check the target and reconcile unresolved deliveries before retrying them.
 

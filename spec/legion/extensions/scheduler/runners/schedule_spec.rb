@@ -194,6 +194,42 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
       .to eq(%w[dispatched task.skipped])
   end
 
+  it 'leaves old GitHub polls and their recovery admissions untouched across repeated ticks' do
+    # The historical destination is just persisted routing data. No collector code is loaded.
+    target = Legion::Data::Model::Function[function_id]
+    target.update(name: 'collect')
+    target.runner.update(routing_key: 'github.technical_events')
+    target.runner.extension.update(exchange: 'github')
+    queue.bind('github', routing_key: 'github.technical_events.collect')
+    id = create_schedule(name: 'github/collect', overlap_policy: 'allow_one_stale', payload: Legion::JSON.dump({ repository: 'example/project' }))
+    expect(client.schedule_tasks(now: now)).to eq(success: true, recorded: 1, skipped: 0, errors: [])
+    expect(client.schedule_tasks(now: now + 300)).to eq(success: true, recorded: 1, skipped: 0, errors: [])
+    expect(client.schedule_tasks(now: now + 900)).to eq(success: true, recorded: 0, skipped: 0, errors: [])
+
+    slots = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.order(:id).all
+    recoveries = Legion::Extensions::Scheduler::Data::Model::ScheduleCollectorRecovery
+    expect(slots.map(&:scheduled_at)).to eq([now, now + 300])
+    expect(recoveries.count).to eq(0)
+    slots.zip(%w[admitted publishing]).each do |slot, status|
+      recoveries.create(task_id: slot.task_id, schedule_id: id, occurrence_id: slot.id, envelope: slot.task.payload,
+                        original_task: Legion::JSON.dump(slot.task.values.slice(:id, :function_id, :function_args, :tenant_id, :status)),
+                        original_occurrence: Legion::JSON.dump({ slot_id: slot.id, slot_schedule_id: id, slot_occurrence_key: slot.occurrence_key }),
+                        admitted_at: now + 900, status: status, reply_mode: 'republish', publication_started_at: status == 'publishing' ? now + 901 : nil)
+    end
+    admissions = recoveries.order(:id).map(&:values)
+    originals = slots.map { |slot| [slot.values.dup, slot.task.values.dup] }
+
+    restarted = Legion::Extensions::Scheduler::Client.new
+    [1800, 3600].each do |elapsed|
+      expect(restarted.schedule_tasks(now: now + elapsed)).to eq(success: true, recorded: 0, skipped: 0, errors: [])
+    end
+    expect(recoveries.order(:id).map(&:values)).to eq(admissions)
+    expect(slots.map { |slot| [slot.refresh.values, slot.task.refresh.values] }).to eq(originals)
+    expect(deliveries.map { |delivery| delivery.last[:task_id] }).to eq(slots.map(&:task_id))
+    expect(Gem.loaded_specs).not_to have_key('lex-github')
+    expect(Legion::Extensions.const_defined?(:Github, false)).to be(false)
+  end
+
   it 'records the same instant for an offset clock on SQLite without a configured database zone' do
     previous = Sequel.database_timezone
     application = Sequel.application_timezone
@@ -563,16 +599,20 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     expect(deliveries.first.last).to include(args: { query: 'sample' }, debug: true, runner_class: 'Legion::Extensions::Example::Runners::Jobs')
   end
 
-  it 'honors the runner routing prefix stored by framework registration' do
+  it 'delivers a registered source once with its persisted chain and occurrence identity' do
     runner = Legion::Data::Model::Function[function_id].runner
     runner.update(routing_key: 'lex.example.runners.jobs')
     runner.extension.update(exchange: 'lex.example')
     queue.bind('lex.example', routing_key: 'lex.example.runners.jobs.#')
-    create_schedule
-    expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+    id = create_schedule(context: Legion::JSON.dump({ chain_id: 42 }))
+    expect(client.schedule_tasks(now: now)).to eq(success: true, recorded: 1, skipped: 0, errors: [])
+    expect(Legion::Extensions::Scheduler::Client.new.schedule_tasks(now: now)).to eq(success: true, recorded: 0, skipped: 0, errors: [])
+    slot = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first
     expect(deliveries.size).to eq(1)
     expect(deliveries.first.first.routing_key).to eq('lex.example.runners.jobs.perform')
-    expect(deliveries.first.last).to include(runner_routing_key: 'lex.example.runners.jobs.perform')
+    expect(deliveries.first.last).to include(runner_routing_key: 'lex.example.runners.jobs.perform', function_id: function_id, function: 'perform',
+                                             args: { value: 7 }, chain_id: 42, schedule_id: id, occurrence_id: slot.id, task_id: slot.task_id)
+    expect(Legion::JSON.load(slot.task.payload)).to include(chain_id: 42, occurrence_id: slot.id)
   end
 
   it 'uses a custom legacy exchange and queue when the runner has no registered prefix' do
