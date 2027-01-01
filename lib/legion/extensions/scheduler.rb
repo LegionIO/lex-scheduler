@@ -14,7 +14,7 @@ module Legion
       class InvalidSchedule < ArgumentError; end
 
       OCCURRENCE_STATUSES = {
-        recorded: 'schedule.recorded', delivered: 'schedule.delivered', skipped: 'schedule.skipped'
+        recorded: 'schedule.recorded', unknown: 'schedule.unknown', delivered: 'schedule.delivered', skipped: 'schedule.skipped'
       }.freeze
 
       # Migrations 001-009 ship under scheduler/data/migrations. The reminder cop does not inspect the filesystem.

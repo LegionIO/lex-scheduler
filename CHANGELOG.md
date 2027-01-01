@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.10] - 2027-01-01
+
+### Fixed
+- Require a committed occurrence for chain-bound source publication. Direct `send_task` requests for scheduled origin return `task.blocked` with `scheduled_origin_required` before task creation.
+- Save the registered source envelope and recheck the original task, schedule, tenant and active chain before sending. Keep rejected slots and their failure receipts. An interrupted confirmation stays unresolved against the same task.
+
 ## [0.4.9] - 2026-12-31
 
 ### Changed

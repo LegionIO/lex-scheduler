@@ -29,7 +29,7 @@ data_migrations = File.join(Gem.loaded_specs.fetch('legion-data').full_gem_path,
 %w[004_add_extensions 005_add_runners 006_add_functions 008_add_tasks 009_add_digital_workers 021_add_archive_tables
    024_add_tenant_partition_columns 031_add_task_depth
    032_add_task_cancelled_at 033_add_task_delay 049_add_remote_invocable_to_functions
-   057_add_routing_key_to_runners 075_add_task_idempotency].each do |migration|
+   057_add_routing_key_to_runners 059_create_chains 075_add_task_idempotency].each do |migration|
   load File.join(data_migrations, "#{migration}.rb")
   Sequel::Migration.descendants.pop.apply(SCHEDULER_SPEC_DB, :up)
 end
@@ -37,6 +37,7 @@ scheduler_migrations = File.expand_path('../lib/legion/extensions/scheduler/data
 Sequel::Migrator.run(SCHEDULER_SPEC_DB, scheduler_migrations)
 
 require 'legion/data/models/function'
+require 'legion/data/models/chain'
 require 'legion/data/models/runner'
 require 'legion/data/models/extension'
 require 'legion/data/models/task'
@@ -68,6 +69,7 @@ RSpec.configure do |config|
     Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.dataset.delete
     Legion::Extensions::Scheduler::Data::Model::Schedule.dataset.delete
     Legion::Data::Model::Task.dataset.delete
+    Legion::Data::Model::Chain.dataset.delete
     Legion::Data::Model::Function.dataset.delete
     Legion::Data::Model::Runner.dataset.delete
     Legion::Data::Model::Extension.dataset.delete

@@ -12,6 +12,7 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     Legion::Data::Model::Function.insert(runner_id: runner_id, name: 'perform')
   end
   let(:deliveries) { [] }
+  let(:chain_id) { Legion::Data::Model::Chain.insert(name: 'example') }
   let(:queue) { Legion::Transport::Connection.channel.queue_declare_without_recording_topology('scheduler-spec') }
 
   before do
@@ -604,15 +605,134 @@ RSpec.describe Legion::Extensions::Scheduler::Runners::Schedule do
     runner.update(routing_key: 'lex.example.runners.jobs')
     runner.extension.update(exchange: 'lex.example')
     queue.bind('lex.example', routing_key: 'lex.example.runners.jobs.#')
-    id = create_schedule(context: Legion::JSON.dump({ chain_id: 42 }))
+    id = create_schedule(context: Legion::JSON.dump({ chain_id: chain_id, tenant_id: 'example' }))
     expect(client.schedule_tasks(now: now)).to eq(success: true, recorded: 1, skipped: 0, errors: [])
     expect(Legion::Extensions::Scheduler::Client.new.schedule_tasks(now: now)).to eq(success: true, recorded: 0, skipped: 0, errors: [])
     slot = Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence.first
     expect(deliveries.size).to eq(1)
     expect(deliveries.first.first.routing_key).to eq('lex.example.runners.jobs.perform')
     expect(deliveries.first.last).to include(runner_routing_key: 'lex.example.runners.jobs.perform', function_id: function_id, function: 'perform',
-                                             args: { value: 7 }, chain_id: 42, schedule_id: id, occurrence_id: slot.id, task_id: slot.task_id)
-    expect(Legion::JSON.load(slot.task.payload)).to include(chain_id: 42, occurrence_id: slot.id)
+                                             args: { value: 7 }, chain_id: chain_id, schedule_id: id, occurrence_id: slot.id, task_id: slot.task_id)
+    saved = Legion::JSON.load(slot.task.payload)
+    expect(saved).to include(chain_id: chain_id, occurrence_id: slot.id, message_type: 'dynamic')
+    expect(saved).not_to have_key(:entry_binding)
+    expect(saved[:options]).to include(schedule_id: id, occurrence_id: slot.id, definition_version: 1, chain_id: chain_id,
+                                       tenant_id: 'example', args: { value: 7 }, routing_key: 'lex.example.runners.jobs.perform')
+    slot.task.update(status: 'task.completed')
+    expect(client.schedule_tasks(now: now + 1)).to include(success: true, recorded: 0)
+    expect(slot.refresh.status).to eq('task.completed')
+  end
+
+  context 'with a configured source chain' do
+    let(:scope) { { chain_id: chain_id, tenant_id: 'example' } }
+    let(:slots) { Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence }
+
+    it 'refuses direct and keyed attempts to supply scheduled origin without creating a task' do
+      [{ context: scope }, { 'chain_id' => chain_id }, { context: { 'entry_binding' => scope } },
+       { schedule_id: 1, occurrence_id: 2, idempotency_key: 'caller' }].each do |request|
+        expect(client.send_task(function_id: function_id, **request)).to eq(success: false, status: 'task.blocked', reason: :scheduled_origin_required)
+      end
+      expect(Legion::Data::Model::Task.count).to eq(0)
+      expect(slots.count).to eq(0)
+      expect(deliveries).to be_empty
+    end
+
+    it 'preserves transformation input separately from routing and native scope' do
+      args = { tenant_id: 'other', chain_id: 99, task_id: 22, function_id: 33 }
+      create_schedule(context: Legion::JSON.dump(scope), payload: Legion::JSON.dump(args), transformation: '$.value')
+      expect(client.schedule_tasks(now: now)).to include(success: true, recorded: 1)
+      expect(deliveries.first.first.routing_key).to eq('task.subtask.transform')
+      expect(deliveries.first.last).to include(**scope, task_id: slots.first.task_id, function_id: function_id, args: args)
+      expect(Legion::JSON.load(slots.first.task.payload)).to include(message_type: 'transform', options: include(transformation: '$.value', args: args))
+    end
+
+    it 'retains the failed slot and error identity after an unroutable publication' do
+      id = create_schedule(context: Legion::JSON.dump(scope))
+      queue.unbind('example', routing_key: 'example.jobs.perform')
+      result = client.schedule_tasks(now: now)
+      slot = slots.first
+      expect(result[:errors]).to contain_exactly(include(schedule_id: id, occurrence_id: slot.id, task_id: slot.task_id, error: /unroutable/))
+      expect(slot.task.status).to eq('task.failed')
+      expect(slot.values).to include(status: 'task.failed', delivered_at: nil, occurrence_key: "schedule:#{id}:1:#{now.iso8601(6)}")
+      expect(Legion::Extensions::Scheduler::Data::Model::ScheduleLog.first.values).to include(task_id: slot.task_id, success: false, status: 'unroutable')
+      queue.bind('example', routing_key: 'example.jobs.perform')
+      expect(Legion::Extensions::Scheduler::Client.new.schedule_tasks(now: now)).to include(recorded: 0)
+      expect(slots.select_map(:task_id)).to eq([slot.task_id])
+      expect(deliveries).to be_empty
+    end
+
+    it 'holds confirmation uncertainty across duplicate publication attempts, polls and client restart' do
+      create_schedule(context: Legion::JSON.dump(scope))
+      allow(Legion::Transport::Publisher).to receive(:publish).and_return(status: :confirm_timeout, accepted: false)
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+      slot = slots.first
+      expect(slot.values).to include(status: 'schedule.unknown', completed_at: nil, delivered_at: nil)
+      expect(slot.task.status).to eq('task.queued')
+      restarted = Legion::Extensions::Scheduler::Client.new
+      expect(restarted.send(:schedule_publish, task: slot.task, occurrence: slot, options: Legion::JSON.load(slot.task.payload)[:options]))
+        .to include(accepted: false)
+      expect(restarted.schedule_tasks(now: now + 60)).to include(recorded: 0)
+      expect(Legion::Transport::Publisher).to have_received(:publish).once
+      slot.task.update(status: 'task.skipped')
+      expect(restarted.schedule_tasks(now: now + 5)).to include(recorded: 0)
+      expect(slot.refresh.values).to include(status: 'task.skipped', delivered_at: nil)
+    end
+
+    it 'records a blocked root on an inactive chain without retrying it on activation' do
+      id = create_schedule(context: Legion::JSON.dump(scope))
+      chain = Legion::Data::Model::Chain[chain_id]
+      chain.update(active: false)
+      result = client.schedule_tasks(now: now)
+      slot = slots.first
+      expect(result[:errors]).to contain_exactly(include(schedule_id: id, occurrence_id: slot.id, task_id: slot.task_id))
+      expect(slot.task.status).to eq('task.blocked')
+      chain.update(active: true)
+      expect(client.schedule_tasks(now: now)).to include(recorded: 0)
+      expect(deliveries).to be_empty
+    end
+
+    it 'keeps pre-send failure distinct from lost confirmation and permits the next distinct slot' do
+      create_schedule(context: Legion::JSON.dump(scope))
+      allow(Legion::Transport::Messages::Dynamic).to receive(:new).and_raise(Legion::Transport::PayloadTooLarge, 'oversize')
+      expect(client.schedule_tasks(now: now)).to include(success: false, recorded: 0)
+      failed = slots.first
+      expect(failed.task.status).to eq('task.failed')
+      expect(failed.delivered_at).to be_nil
+      allow(Legion::Transport::Messages::Dynamic).to receive(:new).and_call_original
+      expect(client.schedule_tasks(now: now + 60)).to include(success: true, recorded: 1)
+      expect(slots.count).to eq(2)
+      expect(deliveries.size).to eq(1)
+      expect(deliveries.first.last[:task_id]).not_to eq(failed.task_id)
+    end
+
+    it 'rejects conflicting root metadata without falling back to an unbound schedule' do
+      [{ function_id: function_id + 1 }, { occurrence_id: 8 }, { entry_binding: {} }, { chain_id: 'bad' }].each do |conflict|
+        create_schedule(context: Legion::JSON.dump(scope.merge(conflict)))
+      end
+      expect(client.schedule_tasks(now: now)[:errors].size).to eq(4)
+      expect(slots.count).to eq(0)
+      expect(deliveries).to be_empty
+    end
+
+    it 'rechecks the exact committed source, schedule and active chain before sending' do
+      id = create_schedule(context: Legion::JSON.dump(scope))
+      schedule = Legion::Extensions::Scheduler::Data::Model::Schedule[id]
+      claim = client.send(:schedule_claim, schedule: schedule.values, scheduled_at: now, now: now, skip: false)
+      task = claim[:task]
+      expect(client.send(:schedule_publish, **claim, options: claim[:options].merge(tenant_id: 'other'))).to include(accepted: false)
+      [[schedule, { active: false }], [schedule, { definition_version: 2 }], [Legion::Data::Model::Chain[chain_id], { active: false }],
+       [task, { tenant_id: 'other' }], [task, { status: 'task.running' }], [task, { cancelled_at: now }], [task, { payload: '{}' }],
+       [claim[:occurrence], { task_id: nil }]].each do |row, changes|
+        original = row.values.slice(*changes.keys)
+        row.class.where(id: row.id).update(changes)
+        expect(client.send(:schedule_publish, **claim)).to include(accepted: false)
+        row.class.where(id: row.id).update(original)
+      end
+      expect(deliveries).to be_empty
+      expect(client.send(:schedule_publish, **claim)).to include(accepted: true)
+      expect(client.send(:schedule_publish, **claim)).to include(accepted: false)
+      expect(deliveries.size).to eq(1)
+    end
   end
 
   it 'uses a custom legacy exchange and queue when the runner has no registered prefix' do

@@ -39,6 +39,10 @@ Use `payload` for a JSON object of business arguments. Legacy payloads wrapping 
 
 When a schedule has `context.tenant_id`, Scheduler records that tenant on the task and sends the same value to the worker. A field inside the business payload cannot change the task tenant.
 
+To bind a schedule to an existing chain, set `context` to a JSON object such as `{ "tenant_id": "example", "chain_id": 7 }`. Use the actual positive ID of the installed chain. Load the Data `Chain` model and verify the source registration, active chain, persisted relationships, completion handling and any configured transformation workers before activation. Scheduler never infers a chain from a function or converts existing schedules.
+
+The original task stores the source `message_type` and `options` alongside the schedule, occurrence, definition version and chain IDs. Scheduler checks that the task is still queued and matches the saved schedule, arguments, tenant and registered route before publishing once. After the source completes, Tasker handles eligible relationships and delays. Scheduler creates no Tasker root or child.
+
 Optional schedule fields include `transformation`, `task_ttl` in milliseconds and per-schedule `interval_basis`, `overlap_policy` and `misfire_policy`. Updating only `cron` replaces an interval and updating only `interval` replaces a cron. A cadence change increments `definition_version` unless the caller supplies it explicitly. A revised one-shot runs once under that new version. Deactivation stops new submissions while task outcomes continue to be reconciled.
 
 ## Reconcile an owned schedule
@@ -106,7 +110,9 @@ outcome from a later poll.
 
 `schedule_tasks` returns `{ success:, recorded:, skipped:, errors: }`. The collector-only `recovery_publications` and `recovery_unknown` counters are gone in 0.4.9. A malformed schedule or failed delivery is logged with its original exception and schedule ID. Other schedules can still run. Programming errors propagate.
 
-The scheduler commits the task and a unique occurrence before publishing, so competing polls cannot submit the same slot. On accepted publication it advances `last_run` to the logical slot and writes a `dispatched` log with `success: nil`. An explicit misfire skip advances the cursor without creating a task. A definite rejection marks the failed task and releases the slot for a later poll. A lost confirmation or an interruption between reservation and delivery recording leaves the slot reserved. Check the target and reconcile unresolved deliveries before retrying them.
+The scheduler commits the task and a unique occurrence before publishing, so competing polls cannot submit the same slot. On accepted publication it advances `last_run` to the logical slot and writes a `dispatched` log with `success: nil`. An explicit misfire skip advances the cursor without creating a task.
+
+For a chain-bound source, a definite refusal retains the failed or blocked task and occurrence, records the reason and advances the matching definition's cursor past that slot. Only a distinct due slot can start new work. An unbound schedule keeps its legacy retry behavior after definite rejection. An interrupted publication leaves the slot reserved in either case. For bound sources, `schedule.unknown` means publication was reserved and its receipt is still uncertain. Reconcile the original task without resending it.
 
 The next poll checks persisted task status and writes a separate outcome log. A terminal task can resolve an interrupted publication without inventing a delivery timestamp. Late confirmations preserve the outcome and never rewind the cursor. A completed interval waits for all transformed children and uses the observed completion time when the task has no terminal timestamp. An unknown outcome remains unresolved.
 
@@ -131,7 +137,7 @@ client.schedule_tasks
 client.send_task(function_id: 42, args: { account_id: 123 }, idempotency_key: 'request-123')
 ```
 
-`send_task` publishes synchronously and returns `{ success:, created:, task:, status: }`. The optional idempotency key reuses a task for the same function while its row exists. Omitting it creates a new task. Legacy top-level business keywords and task metadata are also accepted. `data_model:` selects a scheduler model namespace and `fugit:` selects a parser.
+`send_task` publishes synchronously and returns `{ success:, created:, task:, status: }`. The optional idempotency key reuses a task for the same function while its row exists. Omitting it creates a new task. Legacy top-level business keywords and task metadata are also accepted. Supplying chain, schedule, occurrence, definition version or entry binding metadata returns `{ success: false, status: 'task.blocked', reason: :scheduled_origin_required }` without creating or publishing a task. Use the configured schedule for those roots. `data_model:` selects a scheduler model namespace and `fugit:` selects a parser.
 
 ## Operating modes
 

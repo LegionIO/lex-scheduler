@@ -77,7 +77,7 @@ module Legion
                    Legion::Transport::TenantQuota::QuotaExceededError => e
               handle_exception(e, level: :error, operation: :schedule_tasks, schedule_id: row[:id])
               result[:success] = false
-              result[:errors] << { schedule_id: row[:id], error: e.message }
+              result[:errors] << { schedule_id: row[:id], error: e.message[0, 256] }
             end
             result
           end
@@ -86,6 +86,10 @@ module Legion
             metadata = Legion::Transport::Task::Protocol::METADATA_FIELDS
             raise ArgumentError, 'args must be a Hash' unless args.is_a?(Hash)
             raise ArgumentError, 'context must be a Hash' unless context.is_a?(Hash)
+            if scheduled_origin?(fields: context) || scheduled_origin?(fields: opts)
+              return { success: false, status: task_status(name: :blocked), reason: :scheduled_origin_required }
+            end
+
             raise ArgumentError, 'idempotency_key must not be empty' if !idempotency_key.nil? && idempotency_key.to_s.strip.empty?
 
             args = opts.except(*metadata, *Legion::Transport::Message::ENVELOPE_KEYS) if args.empty?
@@ -116,18 +120,22 @@ module Legion
           end
 
           def schedule_publish(task:, options:, occurrence: nil)
+            chain_id = options[:chain_id] || schedule_json_hash(value: task[:payload], field: :payload)[:chain_id]
+            if chain_id && !schedule_reserve_source(task: task, options: options, occurrence: occurrence)
+              return { accepted: false, status: :scheduled_origin_required }
+            end
+
             message = options.key?(:transformation) ? Legion::Transport::Messages::SubTask : Legion::Transport::Messages::Dynamic
             message.new(**options, task_id: task[:id]).publish!
           rescue Legion::Transport::PublishRejected => e
-            schedule_release(task: task, occurrence: occurrence) if %i[unroutable nacked].include?(e.result[:status])
+            schedule_release(task: task, occurrence: occurrence) if !options[:chain_id] && %i[unroutable nacked].include?(e.result[:status])
             raise
           rescue Legion::Transport::PayloadTooLarge, Legion::Transport::EncryptionNotReady, Legion::Transport::TenantQuota::QuotaExceededError => e
-            schedule_release(task: task, occurrence: occurrence)
+            schedule_release(task: task, occurrence: occurrence) unless options[:chain_id]
             raise e
           end
 
-          # Only a definite rejection releases the slot. A lost broker confirmation
-          # is ambiguous, so a second poll must not publish the same work again.
+          # Legacy submissions alone can release a definitely rejected slot.
           def schedule_release(task:, occurrence:)
             data_connection.transaction do
               task.update(status: task_status(name: :failed), idempotency_key: nil)
