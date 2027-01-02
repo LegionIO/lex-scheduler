@@ -41,7 +41,9 @@ When a schedule has `context.tenant_id`, Scheduler records that tenant on the ta
 
 To bind a schedule to an existing chain, set `context` to a JSON object such as `{ "tenant_id": "example", "chain_id": 7 }`. Use the actual positive ID of the installed chain. Load the Data `Chain` model and verify the source registration, active chain, persisted relationships, completion handling and any configured transformation workers before activation. Scheduler never infers a chain from a function or converts existing schedules.
 
-The original task stores the source `message_type` and `options` alongside the schedule, occurrence, definition version and chain IDs. Scheduler checks that the task is still queued and matches the saved schedule, arguments, tenant and registered route before publishing once. After the source completes, Tasker handles eligible relationships and delays. Scheduler creates no Tasker root or child.
+The original task stores the source `message_type` and `options` alongside the schedule, occurrence, definition version and chain IDs. Scheduler checks that the task is still queued and matches the saved schedule, arguments, tenant and registered route before publishing once. Scheduler creates no Tasker root or child.
+
+**Keep schedules for named chains inactive** until you verify that Tasker can follow the persisted relationship after a scheduled source completes. Tasker 0.4.20 requires an `entry_binding` on the persisted parent task to select a named chain. Scheduler intentionally leaves that binding unset and rejects caller-supplied bindings.
 
 Optional schedule fields include `transformation`, `task_ttl` in milliseconds and per-schedule `interval_basis`, `overlap_policy` and `misfire_policy`. Updating only `cron` replaces an interval and updating only `interval` replaces a cron. A cadence change increments `definition_version` unless the caller supplies it explicitly. A revised one-shot runs once under that new version. Deactivation stops new submissions while task outcomes continue to be reconciled.
 
