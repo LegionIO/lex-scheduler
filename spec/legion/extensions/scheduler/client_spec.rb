@@ -18,12 +18,14 @@ RSpec.describe Legion::Extensions::Scheduler::Client do
     queue.subscribe(manual_ack: false) { |_info, _properties, payload| deliveries << Legion::JSON.load(payload) }
   end
 
-  it 'loads before a database is connected' do
+  it 'loads before a database is connected without lex-github or collector configuration' do
     script = <<~RUBY
       require 'legion/settings'
       Legion::Settings.loader = Legion::Settings::Loader.new
       require 'legion/extensions/scheduler/client'
       Legion::Extensions::Scheduler::Client.new
+      abort 'unexpected GitHub dependency' if Gem.loaded_specs.key?('lex-github') || Legion::Extensions.const_defined?(:Github, false)
+      abort 'unexpected collector defaults' if Legion::Extensions::Scheduler.default_settings.key?(:collector_recovery)
     RUBY
     output, status = Open3.capture2e(RbConfig.ruby, '-e', script)
     expect(status).to be_success, output

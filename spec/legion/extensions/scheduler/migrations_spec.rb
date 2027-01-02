@@ -26,6 +26,15 @@ RSpec.describe 'Scheduler schema compatibility' do
     expect(database.indexes(:schedule_collector_recoveries).values).to include(include(columns: [:occurrence_id], unique: true))
   end
 
+  it 'keeps a saved recovery receipt intact when migrations run again at 009' do
+    Sequel::Migrator.run(database, path, target: 9)
+    receipt = recoveries.create(schedule_id: 1, task_id: 2, occurrence_id: 3, status: 'unknown', reply_mode: 'saved_reply',
+                                original_task: '{"id":2}', original_occurrence: '{"slot_id":3}', envelope: '{"occurrence_id":3}',
+                                admitted_at: Time.utc(2026, 12, 28), publication_result: '{"status":"confirm_timeout"}')
+    expect(Sequel::Migrator.run(database, path)).to eq(9)
+    expect(recoveries[receipt.id].values).to eq(receipt.values)
+  end
+
   it 'preserves definitions and dispatches already written with the main 007 migration' do
     Sequel::Migrator.run(database, path, target: 7)
     schedule = schedules.create(name: 'existing', definition_version: 2, interval_basis: 'completed', interval: 60)

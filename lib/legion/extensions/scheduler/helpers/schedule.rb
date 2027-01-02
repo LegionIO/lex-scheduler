@@ -19,6 +19,10 @@ module Legion
 
           private
 
+          def scheduled_origin?(fields:)
+            fields.transform_keys(&:to_sym).slice(:chain_id, :schedule_id, :occurrence_id, :definition_version, :entry_binding).compact.any?
+          end
+
           def models_class
             Legion::Extensions::Scheduler::Data::Model
           end
@@ -147,13 +151,31 @@ module Legion
           def schedule_inputs(schedule:)
             args = schedule_json_hash(value: schedule[:payload], field: :payload)
             context = schedule_json_hash(value: schedule[:context], field: :context)
+            raise Legion::Extensions::Scheduler::InvalidSchedule, 'schedule context cannot supply an entry binding' if context.key?(:entry_binding)
+
             # 0.3 accepted a wrapped argument hash. Only debug may be forwarded
             # from that format. The stored function still owns the route.
             if args[:args].is_a?(Hash) && (args.keys - %i[args debug function function_id runner_class]).empty?
               context = args.slice(:debug).merge(context)
               args = args[:args]
             end
+            schedule_root_context!(context: context) unless context[:chain_id].nil?
             { args: args, context: context }
+          end
+
+          def schedule_root_context!(context:)
+            unless context[:chain_id].is_a?(Integer) && context[:chain_id].positive?
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'schedule chain_id must be a positive integer'
+            end
+            if context.slice(:task_id, :schedule_id, :occurrence_id, :definition_version, :attempt_id, :execution_token,
+                             :parent_id, :master_id, :relationship_id).compact.any?
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'schedule context conflicts with root identity'
+            end
+            unless context[:tenant_id].nil? || context[:tenant_id].is_a?(String)
+              raise Legion::Extensions::Scheduler::InvalidSchedule, 'schedule tenant_id must be a string'
+            end
+
+            context[:depth] = 0 if context[:depth].nil?
           end
 
           def schedule_envelope(function_id:, args:, context:, transformation:, expiration:)
@@ -161,8 +183,8 @@ module Legion
             raise Legion::Extensions::Scheduler::InvalidSchedule, "schedule target function #{function_id.inspect} does not exist" unless function
 
             runner = function.runner
-            extension = runner.extension
-            unless function[:active] && function[:remote_invocable] && runner[:active] && extension[:active]
+            extension = runner&.extension
+            unless function[:active] && function[:remote_invocable] && runner&.[](:active) && extension&.[](:active)
               raise Legion::Extensions::Scheduler::InvalidSchedule, "schedule target function #{function_id} is disabled or local-only"
             end
 
@@ -171,20 +193,33 @@ module Legion
             options = options.except(:task_id, :attempt_id, :execution_token, :schedule_id, :occurrence_id, :definition_version)
             options.merge!(function_id: function_id, function: function.values[:name], args: args)
             options[:runner_class] = runner[:namespace]
-            prefix = runner[:routing_key]
-            if prefix.to_s.strip.empty?
-              exchange = extension[:exchange].to_s.strip.empty? ? extension[:name] : extension[:exchange]
-              queue = runner[:queue].to_s.strip.empty? ? runner[:name] : runner[:queue]
-              prefix = "#{exchange}.#{queue}"
-            end
-            options[:runner_routing_key] = "#{prefix}.#{function[:name]}"
+            options[:runner_routing_key] = "#{schedule_route_prefix(runner: runner, extension: extension)}.#{function[:name]}"
             options[:routing_key] = options[:runner_routing_key]
             options[:expiration] = expiration unless expiration.nil?
             if schedule_transform?(template: transformation)
               options[:transformation] = transformation
               options[:routing_key] = task_route(name: :transform)
             end
+            schedule_validate_source!(context: context, options: options, function: function, runner: runner, extension: extension) if options[:chain_id]
             options
+          end
+
+          def schedule_route_prefix(runner:, extension:)
+            return runner[:routing_key] unless runner[:routing_key].to_s.strip.empty?
+
+            exchange = extension[:exchange].to_s.strip.empty? ? extension[:name] : extension[:exchange]
+            queue = runner[:queue].to_s.strip.empty? ? runner[:name] : runner[:queue]
+            "#{exchange}.#{queue}"
+          end
+
+          def schedule_validate_source!(context:, options:, function:, runner:, extension:)
+            target = options.slice(:function_id, :function, :runner_class, :runner_routing_key, :routing_key)
+            target[:runner_id] = runner.id
+            target[:exchange] = extension[:exchange]
+            return if context.slice(*target.keys).all? { |key, value| target[key] == value } &&
+                      [function, runner, extension].all? { |row| row[:tenant_id].nil? || row[:tenant_id] == options[:tenant_id] }
+
+            raise Legion::Extensions::Scheduler::InvalidSchedule, 'schedule source target or tenant mismatch'
           end
 
           def schedule_transform?(template:)
@@ -198,7 +233,14 @@ module Legion
 
           def schedule_task_values(options:, overlap_policy: nil)
             status = task_status(name: options.key?(:transformation) ? :transformer_queued : :queued)
-            payload = overlap_policy == 'allow_one_stale' ? options.merge(overlap_policy: overlap_policy) : options
+            payload = options
+            if options[:chain_id]
+              type = options.key?(:transformation) ? :transform : :dynamic
+              payload = options.slice(:schedule_id, :occurrence_id, :definition_version, :chain_id, :tenant_id, :function_id, :function, :runner_class)
+              payload[:message_type] = Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(type)
+              payload[:options] = options
+            end
+            payload = payload.merge(overlap_policy: overlap_policy) if overlap_policy == 'allow_one_stale'
             values = { function_id: options[:function_id], status: status,
                        function_args: json_dump(options[:args]), payload: json_dump(payload) }
             %i[parent_id master_id relationship_id worker_id tenant_id depth].each do |key|

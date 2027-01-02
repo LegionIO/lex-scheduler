@@ -17,6 +17,7 @@ module Legion
             return if times.empty? || schedule_blocked?(schedule: schedule, overlap: policy[:overlap], now: now)
 
             times.each do |scheduled_at|
+              claim = nil
               skip = policy[:misfire] == 'skip' && now - scheduled_at > settings[:misfire_grace_seconds]
               claim = schedule_claim(schedule: schedule, scheduled_at: scheduled_at, now: now, skip: skip)
               break unless claim
@@ -26,18 +27,27 @@ module Legion
               break if !skip && (policy[:overlap] == 'forbid' || policy[:basis] == 'completed')
 
               schedule = schedule.merge(lock_version: schedule[:lock_version] + 1)
-            rescue Legion::Transport::PublishRejected => e
-              raise unless claim && e.result[:status] == :confirm_timeout
+            rescue Legion::Transport::PublishRejected, Legion::Transport::PayloadTooLarge, Legion::Transport::EncryptionNotReady,
+                   Legion::Transport::TenantQuota::QuotaExceededError, Legion::Extensions::Scheduler::InvalidSchedule,
+                   Legion::JSON::ParseError, Sequel::Error => e
+              raise unless claim && claim[:task]
 
-              # A consumer may already have received the message. Report only
-              # the stored identifiers and leave the original claim intact.
               ids = { schedule_id: schedule[:id], occurrence_id: claim.fetch(:occurrence).id, task_id: claim.fetch(:task).id }
-              message = "confirm_timeout delivery=unknown schedule_id=#{ids[:schedule_id]} occurrence_id=#{ids[:occurrence_id]} task_id=#{ids[:task_id]}"
+              reason = schedule_error_reason(error: e)
+              message = "#{reason} schedule_id=#{ids[:schedule_id]} occurrence_id=#{ids[:occurrence_id]} task_id=#{ids[:task_id]}"
               handle_exception(e.exception(message), level: :error, operation: :schedule_tasks, **ids)
               result[:success] = false
               result[:errors] << ids.merge(error: message)
               break
             end
+          end
+
+          def schedule_error_reason(error:)
+            return error.message[0, 100] if error.is_a?(Legion::Extensions::Scheduler::InvalidSchedule)
+            return error.class.name unless error.is_a?(Legion::Transport::PublishRejected)
+
+            status = error.result[:status]
+            status == :confirm_timeout ? 'confirm_timeout delivery=unknown' : status.to_s[0, 100]
           end
 
           def schedule_blocked?(schedule:, overlap:, now:)
@@ -63,7 +73,7 @@ module Legion
             return false unless task.values.values_at(:updated, :cancelled_at, :results, :parent_id, :master_id, :relationship_id, :worker_id,
                                                       :task_delay, :idempotency_key, :attempt_id, :execution_token, :completed_at).all?(&:nil?)
 
-            packet = schedule_json_hash(value: task[:payload], field: :payload)
+            packet = schedule_saved_options(task: task)
             return false unless original_poll?(schedule: schedule, slot: slot, task: task, packet: packet)
             return false unless packet[:definition_version] == schedule[:definition_version]
             return false if packet.key?(:overlap_policy) && packet[:overlap_policy] != schedule[:overlap_policy]
@@ -71,6 +81,17 @@ module Legion
             expected = schedule_envelope(function_id: schedule[:function_id], transformation: schedule[:transformation],
                                          expiration: schedule[:task_ttl], **schedule_inputs(schedule: schedule))
             packet.except(:schedule_id, :occurrence_id, :definition_version, :overlap_policy) == expected
+          end
+
+          def schedule_saved_options(task:)
+            packet = schedule_json_hash(value: task[:payload], field: :payload)
+            return packet unless packet.key?(:message_type)
+
+            options = packet[:options]
+            fields = %i[schedule_id occurrence_id definition_version chain_id tenant_id function_id]
+            return {} unless options.is_a?(Hash) && packet.slice(*fields) == options.slice(*fields)
+
+            options.merge(packet.slice(:overlap_policy))
           end
 
           # During the claim, defer a busy task to the next poll. A worker
@@ -96,8 +117,9 @@ module Legion
             scope = %i[tenant_id parent_id master_id relationship_id]
             return false unless task.values.values_at(*scope) == packet.values_at(*scope)
 
+            context = schedule_inputs(schedule: schedule)[:context]
             packet[:args].is_a?(Hash) && task[:function_args] == json_dump(packet[:args]) &&
-              task[:tenant_id] == schedule_inputs(schedule: schedule)[:context][:tenant_id]
+              task[:tenant_id] == context[:tenant_id] && packet[:chain_id] == context[:chain_id]
           end
 
           # Commit the version check and unique slot before sending so consumers
@@ -107,10 +129,7 @@ module Legion
             data_connection.transaction do
               claim = models_class::Schedule.where(id: schedule[:id], active: true, lock_version: schedule[:lock_version],
                                                    definition_version: schedule[:definition_version])
-              if schedule[:overlap_policy] == 'allow_one_stale'
-                claim = claim.where(schedule.slice(:function_id, :payload, :context, :transformation, :task_ttl, :overlap_policy, :interval_basis,
-                                                   :misfire_policy))
-              end
+              claim = claim.where(schedule.slice(*Legion::Extensions::Scheduler::Helpers::Reconciliation::DEFINITION_FIELDS))
               changed = claim.update(lock_version: schedule[:lock_version] + 1)
               next if changed.zero? || models_class::ScheduleOccurrence.first(occurrence_key: key)
               # A late consumer may have started between the initial poll
@@ -122,38 +141,114 @@ module Legion
                 status: Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(skip ? :skipped : :recorded)
               )
               if skip
-                models_class::Schedule.where(id: schedule[:id]).update(last_run: scheduled_at, updated: now)
+                schedule_advance_cursor(occurrence: occurrence, now: now)
                 next { occurrence: occurrence }
               end
 
-              options = schedule_envelope(function_id: schedule[:function_id], transformation: schedule[:transformation],
-                                          expiration: schedule[:task_ttl], **schedule_inputs(schedule: schedule))
-              options.merge!(schedule_id: schedule[:id], occurrence_id: occurrence[:id], definition_version: schedule[:definition_version])
+              options = schedule_source_options(schedule: schedule, occurrence: occurrence)
               task = Legion::Data::Model::Task.create(schedule_task_values(options: options, overlap_policy: schedule[:overlap_policy]))
               occurrence.update(task_id: task[:id])
               { occurrence: occurrence, options: options, task: task }
             end
           end
 
+          def schedule_source_options(schedule:, occurrence:)
+            options = schedule_envelope(function_id: schedule[:function_id], transformation: schedule[:transformation],
+                                        expiration: schedule[:task_ttl], **schedule_inputs(schedule: schedule))
+            options.merge(schedule_id: schedule[:id], occurrence_id: occurrence.id, definition_version: schedule[:definition_version])
+          end
+
+          # Win the original slot once. From this point a crash may mean delivery.
+          # The conditional update commits before any broker I/O.
+          def schedule_reserve_source(task:, options:, occurrence:)
+            return false unless occurrence && options[:chain_id] && occurrence[:task_id] == task.id
+
+            schedule = models_class::Schedule[occurrence[:schedule_id]]&.values
+            return false unless schedule && schedule[:active] && schedule[:definition_version] == options[:definition_version]
+            unless occurrence[:occurrence_key] == "#{schedule_key_prefix(schedule: schedule)}#{occurrence[:scheduled_at].to_time.getutc.iso8601(6)}"
+              return false
+            end
+
+            expected = schedule_source_options(schedule: schedule, occurrence: occurrence)
+            return false unless options.eql?(expected)
+
+            values = schedule_task_values(options: expected, overlap_policy: schedule[:overlap_policy])
+            unless task.values.slice(*values.keys) == values && task[:tenant_id] == expected[:tenant_id] && task[:worker_id] == expected[:worker_id]
+              return false
+            end
+
+            original = schedule_source_task(task: task)
+            chain = Legion::Data::Model::Chain.where(id: options[:chain_id], active: true)
+            current = models_class::Schedule.where(schedule.slice(:id, :active, :definition_version, :lock_version,
+                                                                  *Legion::Extensions::Scheduler::Helpers::Reconciliation::DEFINITION_FIELDS))
+            statuses = Legion::Extensions::Scheduler::OCCURRENCE_STATUSES
+            models_class::ScheduleOccurrence.where(occurrence.values).where(status: statuses.fetch(:recorded), delivered_at: nil, completed_at: nil)
+                                            .where(original.exists).where(chain.exists).where(current.exists).update(status: statuses.fetch(:unknown)) == 1
+          end
+
+          def schedule_source_task(task:)
+            snapshot = task.values.slice(:id, :function_id, :tenant_id, :worker_id, :depth, :function_args, :payload, :status)
+            untouched = task.values.slice(:updated, :results, :cancelled_at, :parent_id, :master_id, :relationship_id, :task_delay,
+                                          :idempotency_key, :attempt_id, :execution_token, :completed_at).transform_values { nil }
+            Legion::Data::Model::Task.where(snapshot).where(untouched)
+          end
+
           def schedule_publish_occurrence(occurrence:, options:, task:, now:)
-            schedule_publish(task: task, options: options, occurrence: occurrence)
+            receipt = schedule_publish(task: task, options: options, occurrence: occurrence)
+            raise Legion::Extensions::Scheduler::InvalidSchedule, receipt[:status].to_s unless receipt[:accepted]
+
             data_connection.transaction do
               # A fast consumer can finish before the publisher receives confirmation.
               statuses = Legion::Extensions::Scheduler::OCCURRENCE_STATUSES
-              slot = models_class::ScheduleOccurrence.where(id: occurrence[:id])
-              changed = slot.where(status: statuses.fetch(:recorded)).update(delivered_at: now, status: statuses.fetch(:delivered))
-              slot.update(delivered_at: now) if changed.zero?
+              slot = models_class::ScheduleOccurrence.where(occurrence.values.slice(:id, :schedule_id, :task_id, :occurrence_key))
+              pending = statuses.fetch(options[:chain_id] ? :unknown : :recorded)
+              changed = slot.where(status: pending).update(delivered_at: now, status: statuses.fetch(:delivered))
+              if changed.zero? && slot.where(delivered_at: nil).update(delivered_at: now).zero?
+                raise Legion::Extensions::Scheduler::InvalidSchedule, 'publication receipt mismatch'
+              end
+
               models_class::ScheduleLog.create(schedule_id: occurrence[:schedule_id], task_id: task[:id], function_id: task[:function_id],
                                                success: nil, status: 'dispatched', created: now)
-              schedule_advance_cursor(occurrence: occurrence, now: now)
+              schedule_advance_cursor(occurrence: occurrence, now: now, version: options[:definition_version])
+            end
+          rescue Legion::Extensions::Scheduler::InvalidSchedule, Legion::JSON::ParseError => e
+            schedule_refusal(occurrence: occurrence, task: task, now: now, reason: :scheduled_origin_required, status: :blocked, options: options)
+            raise e
+          rescue Legion::Transport::PublishRejected => e
+            if %i[unroutable nacked].include?(e.result[:status])
+              schedule_refusal(occurrence: occurrence, task: task, now: now, reason: e.result[:status], status: :failed, options: options)
+            end
+            raise
+          rescue Legion::Transport::PayloadTooLarge, Legion::Transport::EncryptionNotReady, Legion::Transport::TenantQuota::QuotaExceededError => e
+            schedule_refusal(occurrence: occurrence, task: task, now: now, reason: e.class.name, status: :failed, options: options)
+            raise
+          end
+
+          def schedule_refusal(occurrence:, task:, now:, reason:, status:, options:)
+            return unless options[:chain_id]
+
+            statuses = Legion::Extensions::Scheduler::OCCURRENCE_STATUSES
+            pending = statuses.fetch(status == :blocked ? :recorded : :unknown)
+            slot = models_class::ScheduleOccurrence.where(occurrence.values.slice(:id, :schedule_id, :occurrence_key))
+                                                   .where(task_id: task.id, status: pending, delivered_at: nil, completed_at: nil)
+            data_connection.transaction do
+              original = schedule_source_task(task: task).where(status: [task_status(name: :queued), task_status(name: :transformer_queued)])
+              outcome = task_status(name: status)
+              next if slot.where(original.exists).update(status: outcome, completed_at: now).zero?
+
+              raise Sequel::Rollback if original.update(status: outcome).zero?
+
+              models_class::ScheduleLog.create(schedule_id: occurrence[:schedule_id], task_id: task.id, function_id: task[:function_id],
+                                               success: false, status: reason.to_s, created: now)
+              schedule_advance_cursor(occurrence: occurrence, now: now, version: options[:definition_version])
             end
           end
 
-          def schedule_advance_cursor(occurrence:, now:)
+          def schedule_advance_cursor(occurrence:, now:, version: nil)
             slot = occurrence[:scheduled_at]
-            models_class::Schedule.where(id: occurrence[:schedule_id])
-                                  .where { (last_run =~ nil) | (last_run < slot) }
-                                  .update(last_run: slot, updated: now)
+            current = models_class::Schedule.where(id: occurrence[:schedule_id])
+            current = current.where(definition_version: version) if version
+            current.where { (last_run =~ nil) | (last_run < slot) }.update(last_run: slot, updated: now)
           end
 
           def schedule_reconcile(schedule:, now:)
@@ -164,8 +259,8 @@ module Legion
               next unless outcome && (outcome[:completed_at] || outcome[:status] != occurrence[:status])
 
               receipt = occurrences.where(occurrence.values.slice(:id, :task_id, :occurrence_key, :scheduled_at, :status, :completed_at))
-              if schedule[:overlap_policy] == 'allow_one_stale'
-                packet = schedule_json_hash(value: task[:payload], field: :payload)
+              if schedule[:overlap_policy] == 'allow_one_stale' || schedule_json_hash(value: schedule[:context], field: :context)[:chain_id]
+                packet = schedule_saved_options(task: task)
                 next unless original_poll?(schedule: schedule, slot: occurrence, task: task, packet: packet)
 
                 identity = task.values.slice(:id, :function_id, :tenant_id, :function_args, :payload, :status, :cancelled_at, :parent_id, :master_id,
@@ -177,7 +272,9 @@ module Legion
                 next if changed.zero?
 
                 # Recovery after interruption can prove completion without a broker receipt.
-                schedule_advance_cursor(occurrence: occurrence, now: now) if outcome[:completed_at] && !occurrence[:delivered_at]
+                if outcome[:completed_at] && !occurrence[:delivered_at]
+                  schedule_advance_cursor(occurrence: occurrence, now: now, version: packet && packet[:definition_version])
+                end
                 models_class::ScheduleLog.create(schedule_id: schedule[:id], task_id: occurrence[:task_id], success: outcome[:success],
                                                  status: outcome[:status], created: outcome[:completed_at] || now)
               end
